@@ -8,10 +8,8 @@ use std::path::Path;
 use std::process::{Command, Stdio};
 
 fn run_with_stdin(xdg: &Path, stdin_payload: &str) -> std::process::Output {
-    let mut cmd = Command::new(hyprlayer_bin())
+    let mut cmd = isolate(&mut Command::new(hyprlayer_bin()), xdg)
         .args(["telemetry", "record-from-hook"])
-        .env("XDG_CONFIG_HOME", xdg)
-        .env("HOME", xdg)
         .env("HYPRLAYER_DISABLE_BACKGROUND_FLUSH", "1")
         .env_remove("HYPRLAYER_TELEMETRY_KEY")
         .env_remove("HYPRLAYER_ORG_ID")

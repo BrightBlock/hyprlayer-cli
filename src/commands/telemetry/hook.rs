@@ -104,7 +104,7 @@ pub fn status_cmd(args: TelemetryHookStatusArgs) -> Result<()> {
 }
 
 pub fn settings_path() -> Result<PathBuf> {
-    let home = dirs::home_dir()
+    let home = crate::paths::home_dir()
         .ok_or_else(|| anyhow::anyhow!("could not resolve $HOME for ~/.claude/settings.json"))?;
     Ok(home.join(".claude").join("settings.json"))
 }

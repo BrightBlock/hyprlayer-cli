@@ -25,7 +25,7 @@ const TELEMETRY_DIR: &str = "telemetry";
 const SPOOL_FILE: &str = "spool.jsonl";
 
 pub fn telemetry_dir() -> std::io::Result<PathBuf> {
-    let base = dirs::config_dir()
+    let base = crate::paths::config_dir()
         .ok_or_else(|| std::io::Error::other("could not determine config directory"))?;
     Ok(base.join("hyprlayer").join(TELEMETRY_DIR))
 }

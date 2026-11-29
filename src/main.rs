@@ -12,6 +12,7 @@ mod hooks;
 mod http;
 mod integrity;
 mod orchestrate;
+mod paths;
 mod secure_fs;
 mod telemetry;
 mod version;
