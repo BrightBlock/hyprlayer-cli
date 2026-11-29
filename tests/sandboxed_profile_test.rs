@@ -105,7 +105,8 @@ fn thoughts_init_writes_the_tilde_repo_and_platform_links_inside_the_profile() {
     );
     assert!(profile.join("thoughts").join("repos").join("code").is_dir());
     assert!(profile.join("thoughts").join("global").is_dir());
-    // Init installs the agent bundle: its links must land in the sandbox too.
-    assert!(profile.join(".claude").is_dir());
-    assert!(profile.join(".codex").is_dir());
+    // Init downloads the agent bundle: its links must land in the sandbox too.
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(profile.join(".claude").is_dir(), "{stderr}");
+    assert!(profile.join(".codex").is_dir(), "{stderr}");
 }
