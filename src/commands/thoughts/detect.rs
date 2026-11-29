@@ -172,7 +172,7 @@ pub fn guard_git_thoughts_root(
 /// Probe well-known home-relative names for an existing thoughts repo, to seed
 /// the interactive prompt. Returns the first that is recognizably a thoughts dir.
 pub fn detect_existing_thoughts_dir(repos_dir: &str, global_dir: &str) -> Option<PathBuf> {
-    let home = dirs::home_dir()?;
+    let home = crate::paths::home_dir()?;
     // ~/thoughts via get_default_thoughts_repo() so it stays one source of truth.
     let candidates = [
         get_default_thoughts_repo().ok(),

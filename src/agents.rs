@@ -135,7 +135,7 @@ impl AgentTool {
     pub(crate) fn dest_dir(&self) -> Result<PathBuf> {
         match self {
             Self::Claude => {
-                let home = dirs::home_dir()
+                let home = crate::paths::home_dir()
                     .ok_or_else(|| anyhow::anyhow!("Could not determine home directory"))?;
                 Ok(home.join(".claude"))
             }
@@ -468,13 +468,13 @@ fn friendly_asset_download_error(tag: &str, asset: &str, error: http::HttpError)
 }
 
 fn codex_dest_dir() -> Result<PathBuf> {
-    let home =
-        dirs::home_dir().ok_or_else(|| anyhow::anyhow!("Could not determine home directory"))?;
+    let home = crate::paths::home_dir()
+        .ok_or_else(|| anyhow::anyhow!("Could not determine home directory"))?;
     Ok(home.join(".codex"))
 }
 
 fn agent_store_root() -> Result<PathBuf> {
-    let config = dirs::config_dir()
+    let config = crate::paths::config_dir()
         .ok_or_else(|| anyhow::anyhow!("Could not determine config directory"))?;
     Ok(config.join("hyprlayer").join(AGENT_STORE_DIR))
 }
@@ -522,8 +522,8 @@ pub(crate) fn install_bundle_set(
 }
 
 fn codex_skills_dir() -> Result<PathBuf> {
-    let home =
-        dirs::home_dir().ok_or_else(|| anyhow::anyhow!("Could not determine home directory"))?;
+    let home = crate::paths::home_dir()
+        .ok_or_else(|| anyhow::anyhow!("Could not determine home directory"))?;
     Ok(home.join(".agents").join("skills"))
 }
 
@@ -2053,7 +2053,7 @@ fn cleanup_retired_harness_at(
 fn cleanup_retired_harnesses() -> Vec<String> {
     let mut removed = Vec::new();
 
-    if let Some(config) = dirs::config_dir() {
+    if let Some(config) = crate::paths::config_dir() {
         let manifest = retired_harness_manifest(
             "Copilot",
             include_str!("agents/frozen/copilot-retired.json"),
@@ -2069,7 +2069,7 @@ fn cleanup_retired_harnesses() -> Vec<String> {
         );
     }
 
-    if let Some(home) = dirs::home_dir() {
+    if let Some(home) = crate::paths::home_dir() {
         let manifest = retired_harness_manifest(
             "OpenCode",
             include_str!("agents/frozen/opencode-retired.json"),

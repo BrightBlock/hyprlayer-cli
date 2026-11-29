@@ -1,0 +1,5 @@
+disallowed-methods = [
+    { path = "dirs::home_dir", reason = "use crate::paths::home_dir, which honours USERPROFILE on Windows" },
+    { path = "dirs::config_dir", reason = "use crate::paths::config_dir, which honours APPDATA on Windows" },
+    { path = "shellexpand::tilde", reason = "use crate::config::expand_path, which expands through crate::paths::home_dir" },
+]

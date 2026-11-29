@@ -127,14 +127,27 @@ pub fn run_in(xdg: &Path, cwd: &Path, args: &[&str]) -> std::process::Output {
     run_inner(xdg, Some(cwd), args)
 }
 
+/// Points every home and config lookup at `home`, the Windows profile included.
+pub fn isolate<'a>(cmd: &'a mut Command, home: &Path) -> &'a mut Command {
+    for var in [
+        "HOME",
+        "XDG_CONFIG_HOME",
+        "USERPROFILE",
+        "APPDATA",
+        "LOCALAPPDATA",
+    ] {
+        cmd.env(var, home);
+    }
+    cmd
+}
+
 fn run_inner(xdg: &Path, cwd: Option<&Path>, args: &[&str]) -> std::process::Output {
     let mut cmd = Command::new(hyprlayer_bin());
     if let Some(cwd) = cwd {
         cmd.current_dir(cwd);
     }
-    cmd.args(args)
-        .env("XDG_CONFIG_HOME", xdg)
-        .env("HOME", xdg)
+    isolate(&mut cmd, xdg)
+        .args(args)
         // Keep the detached background `telemetry flush` from racing the
         // spool these tests assert on (and from POSTing to PostHog).
         .env("HYPRLAYER_DISABLE_BACKGROUND_FLUSH", "1")

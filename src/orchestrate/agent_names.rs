@@ -35,7 +35,7 @@ pub struct ClaudeRegistry;
 impl AgentRegistry for ClaudeRegistry {
     fn search_paths(&self) -> Vec<PathBuf> {
         let mut dirs = vec![PathBuf::from("./.claude/agents")];
-        if let Some(home) = dirs::home_dir() {
+        if let Some(home) = crate::paths::home_dir() {
             dirs.push(home.join(".claude/agents"));
         }
         dirs
@@ -120,7 +120,7 @@ impl AgentRegistry for CodexRegistry {
     /// `orchestrate` validates against the user's registry without owning it.
     fn search_paths(&self) -> Vec<PathBuf> {
         let mut dirs = vec![PathBuf::from("./.codex/agents")];
-        if let Some(home) = dirs::home_dir() {
+        if let Some(home) = crate::paths::home_dir() {
             dirs.push(home.join(".codex").join("agents"));
         }
         dirs

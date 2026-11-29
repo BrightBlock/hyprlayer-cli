@@ -928,19 +928,21 @@ fn build_v3_backend(
 }
 
 pub fn get_default_config_path() -> anyhow::Result<PathBuf> {
-    let config_dir = dirs::config_dir()
+    let config_dir = crate::paths::config_dir()
         .ok_or_else(|| anyhow::anyhow!("Could not determine config directory"))?;
     Ok(config_dir.join("hyprlayer").join("config.json"))
 }
 
 pub fn get_default_thoughts_repo() -> anyhow::Result<PathBuf> {
-    let home_dir =
-        dirs::home_dir().ok_or_else(|| anyhow::anyhow!("Could not determine home directory"))?;
+    let home_dir = crate::paths::home_dir()
+        .ok_or_else(|| anyhow::anyhow!("Could not determine home directory"))?;
     Ok(home_dir.join("thoughts"))
 }
 
 pub fn expand_path(path: &str) -> PathBuf {
-    let expanded = shellexpand::tilde(path);
+    let expanded = shellexpand::tilde_with_context(path, || {
+        crate::paths::home_dir().and_then(|h| h.into_os_string().into_string().ok())
+    });
     PathBuf::from(expanded.as_ref())
 }
 
@@ -2054,7 +2056,7 @@ mod tests {
             global_dir: "g".to_string(),
         };
         let root = s.obsidian_root().unwrap();
-        let home = dirs::home_dir().unwrap();
+        let home = crate::paths::home_dir().unwrap();
         assert_eq!(root, home.join("vault").join("hyprlayer"));
     }
 

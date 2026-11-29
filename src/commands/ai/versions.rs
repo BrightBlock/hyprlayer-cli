@@ -212,7 +212,7 @@ impl ReleaseCache {
 }
 
 fn cache_path(harness: &str) -> Result<PathBuf> {
-    let base = dirs::config_dir()
+    let base = crate::paths::config_dir()
         .ok_or_else(|| anyhow::anyhow!("Could not determine config directory"))?;
     Ok(base
         .join("hyprlayer")
