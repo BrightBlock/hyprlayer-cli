@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::Duration;
 
-use common::{hyprlayer_bin, isolated_dirs, run};
+use common::{hyprlayer_bin, isolate, isolated_dirs, run};
 use saphyr::{LoadableYamlNode, MarkedYaml};
 use wait_timeout::ChildExt;
 
@@ -617,7 +617,7 @@ fn spawn_compile_with_piped_stdin(
     block: &Path,
     plan_path: &Path,
 ) -> std::process::Child {
-    Command::new(hyprlayer_bin())
+    isolate(&mut Command::new(hyprlayer_bin()), xdg)
         .args([
             "orchestrate",
             "compile",
@@ -625,8 +625,6 @@ fn spawn_compile_with_piped_stdin(
             "--target",
             "claude",
         ])
-        .env("XDG_CONFIG_HOME", xdg)
-        .env("HOME", xdg)
         .stdin(Stdio::piped())
         .stdout(Stdio::from(std::fs::File::create(plan_path).unwrap()))
         .stderr(Stdio::null())
