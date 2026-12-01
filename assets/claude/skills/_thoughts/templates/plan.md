@@ -2,6 +2,8 @@
 
 Skills that produce implementation plans use this body structure. Populate every `[placeholder]`. Phase blocks repeat as needed.
 
+**Project override.** On `git`/`obsidian`, if the project has `thoughts/shared/plan_template.md`, use it in place of the template below. Its body replaces this one, and when it opens with a YAML frontmatter block, every key in that block goes into the plan's frontmatter next to the required schema fields, with its placeholder filled in. Where a key is also a schema field, the project's placeholder says how to fill it. Without that file, or on `notion`/`anytype`, use the template below.
+
 For `git`/`obsidian` backends, prepend YAML frontmatter with every required schema field (see `_thoughts/required-metadata.md`). For `notion`/`anytype`, schema fields ride as typed properties — do NOT duplicate them in the body.
 
 ````markdown

@@ -241,7 +241,7 @@ orchestration:
         - { value: phase-outline, src: "the outline the user approved in approve-outline" }
         - { value: findings,      src: "the verified sub-agent maps and reports" }
         - { value: repo-root,     src: pwd }
-        - { value: template,      src: "_thoughts/templates/plan.md" }
+        - { value: template,      src: "thoughts/shared/plan_template.md if the project has one (git/obsidian), else _thoughts/templates/plan.md" }
       ask: [phases-in-dependency-order, verified-file-paths, success-criteria-split]
       on:
         "BLOCKER:": resolve-with-the-user-if-it-needs-a-decision-then-respawn
