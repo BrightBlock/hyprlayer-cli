@@ -32,6 +32,17 @@ fn git(profile: &Path, cwd: &Path, args: &[&str]) -> String {
 }
 
 fn fixture() -> Fixture {
+    let f = unpushed_fixture();
+    git(
+        &f.profile,
+        &f.thoughts,
+        &["push", "--quiet", "--set-upstream", "origin", "main"],
+    );
+    f
+}
+
+/// A thoughts repo whose `origin` is a bare, empty remote it has never pushed to.
+fn unpushed_fixture() -> Fixture {
     let (dir, profile) = isolated_dirs();
     std::fs::write(
         profile.join(".gitconfig"),
@@ -54,11 +65,6 @@ fn fixture() -> Fixture {
         &profile,
         &thoughts,
         &["remote", "add", "origin", remote.to_str().unwrap()],
-    );
-    git(
-        &profile,
-        &thoughts,
-        &["push", "--quiet", "--set-upstream", "origin", "main"],
     );
     std::fs::create_dir_all(code.join("thoughts")).unwrap();
     git(&profile, &code, &["init", "--quiet"]);
@@ -201,4 +207,27 @@ fn a_conflicting_remote_fails_and_leaves_no_rebase_in_progress() {
         std::fs::read_to_string(f.thoughts.join("seed.md")).unwrap(),
         "ours\n"
     );
+}
+
+#[test]
+fn a_first_sync_to_an_empty_remote_pushes_and_sets_the_upstream() {
+    let f = unpushed_fixture();
+    f.note("a.md", "a\n");
+
+    let out = f.sync();
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert_eq!(f.head(&f.thoughts), f.head(&f.remote));
+    assert_eq!(
+        git(
+            &f.profile,
+            &f.thoughts,
+            &["rev-parse", "--abbrev-ref", "main@{upstream}"]
+        ),
+        "origin/main"
+    );
+
+    f.note("b.md", "b\n");
+    let out = f.sync();
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert_eq!(f.head(&f.thoughts), f.head(&f.remote));
 }

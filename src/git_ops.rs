@@ -198,9 +198,22 @@ impl GitRepo {
         Some(ahead > 0)
     }
 
+    pub fn has_commits(&self) -> bool {
+        self.repo.head().is_ok_and(|head| head.target().is_some())
+    }
+
     pub fn push(&self) -> Result<()> {
+        self.run_push(&["push"])
+    }
+
+    /// Pushes a branch with no upstream yet to `origin`, the remote `remote_url` reads.
+    pub fn push_set_upstream(&self) -> Result<()> {
+        self.run_push(&["push", "--set-upstream", "origin", "HEAD"])
+    }
+
+    fn run_push(&self, args: &[&str]) -> Result<()> {
         let output = Command::new("git")
-            .args(["push"])
+            .args(args)
             .current_dir(&self.path)
             .output()
             .context("Failed to execute git push")?;
