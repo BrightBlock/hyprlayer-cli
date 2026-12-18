@@ -132,7 +132,8 @@ impl GitRepo {
         remote.url().map(String::from)
     }
 
-    /// Pull with rebase using git command (git2 doesn't support rebase well)
+    /// Pull with rebase using git command (git2 doesn't support rebase well).
+    /// A failed rebase is aborted, so the repository is never left mid-rebase.
     pub fn pull_rebase(&self) -> Result<()> {
         let output = Command::new("git")
             .args(["pull", "--rebase"])
@@ -144,31 +145,82 @@ impl GitRepo {
             return Ok(());
         }
 
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        let is_conflict = ["CONFLICT", "Automatic merge failed", "Patch failed"]
-            .iter()
-            .any(|s| stderr.contains(s));
-
-        if is_conflict {
+        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+        if self.abort_rebase_in_progress()? {
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            let conflicts: Vec<&str> = stdout
+                .lines()
+                .filter(|l| l.starts_with("CONFLICT"))
+                .collect();
             anyhow::bail!(
-                "Merge conflict detected. Please resolve conflicts manually in {:?}",
-                self.path
+                "git pull --rebase could not apply local commits in {:?}, so the rebase was aborted. Pull and resolve the conflict there, then sync again.\n{}",
+                self.path,
+                if conflicts.is_empty() {
+                    stderr
+                } else {
+                    conflicts.join("\n")
+                }
             );
         }
 
         anyhow::bail!("git pull --rebase failed: {}", stderr);
     }
 
-    pub fn push(&self) -> Result<()> {
+    fn abort_rebase_in_progress(&self) -> Result<bool> {
+        let git_dir = self.repo.path();
+        let in_progress = ["rebase-merge", "rebase-apply"]
+            .iter()
+            .any(|d| git_dir.join(d).exists());
+        if !in_progress {
+            return Ok(false);
+        }
         let output = Command::new("git")
-            .args(["push"])
+            .args(["rebase", "--abort"])
+            .current_dir(&self.path)
+            .output()
+            .context("Failed to execute git rebase --abort")?;
+        if !output.status.success() {
+            anyhow::bail!(
+                "git rebase --abort failed in {:?}: {}",
+                self.path,
+                String::from_utf8_lossy(&output.stderr).trim()
+            );
+        }
+        Ok(true)
+    }
+
+    /// Whether HEAD has commits its upstream lacks; `None` without an upstream.
+    pub fn ahead_of_upstream(&self) -> Option<bool> {
+        let head = self.repo.head().ok()?;
+        let local = head.target()?;
+        let upstream = git2::Branch::wrap(head).upstream().ok()?.get().target()?;
+        let (ahead, _) = self.repo.graph_ahead_behind(local, upstream).ok()?;
+        Some(ahead > 0)
+    }
+
+    pub fn has_commits(&self) -> bool {
+        self.repo.head().is_ok_and(|head| head.target().is_some())
+    }
+
+    pub fn push(&self) -> Result<()> {
+        self.run_push(&["push"])
+    }
+
+    /// Pushes a branch with no upstream yet to `origin`, the remote `remote_url` reads.
+    pub fn push_set_upstream(&self) -> Result<()> {
+        self.run_push(&["push", "--set-upstream", "origin", "HEAD"])
+    }
+
+    fn run_push(&self, args: &[&str]) -> Result<()> {
+        let output = Command::new("git")
+            .args(args)
             .current_dir(&self.path)
             .output()
             .context("Failed to execute git push")?;
 
         if !output.status.success() {
             let stderr = String::from_utf8_lossy(&output.stderr);
-            return Err(anyhow::anyhow!("git push failed: {}", stderr));
+            anyhow::bail!("git push failed: {}", stderr.trim());
         }
 
         Ok(())

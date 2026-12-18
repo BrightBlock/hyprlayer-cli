@@ -75,15 +75,17 @@ impl ThoughtsBackend for GitBackend {
             return Ok(());
         }
 
-        if let Err(e) = git_repo.pull_rebase() {
-            eprintln!(
-                "{}",
-                format!("Warning: pull --rebase failed: {}", e).yellow()
-            );
+        if git_repo.ahead_of_upstream().is_none() {
+            if git_repo.has_commits() {
+                git_repo.push_set_upstream()?;
+            }
+            return Ok(());
         }
 
-        if had_changes && let Err(e) = git_repo.push() {
-            eprintln!("{}", format!("Warning: push failed: {}", e).yellow());
+        git_repo.pull_rebase()?;
+
+        if had_changes || git_repo.ahead_of_upstream().unwrap_or(false) {
+            git_repo.push()?;
         }
 
         Ok(())
