@@ -1,7 +1,8 @@
 use anyhow::{Context, Result};
 use git2::{Repository, Status, StatusOptions};
-use std::process::Command;
 use std::time::UNIX_EPOCH;
+
+use crate::backends::notes_guard::git;
 
 pub struct GitRepo {
     repo: Repository,
@@ -135,9 +136,8 @@ impl GitRepo {
     /// Pull with rebase using git command (git2 doesn't support rebase well).
     /// A failed rebase is aborted, so the repository is never left mid-rebase.
     pub fn pull_rebase(&self) -> Result<()> {
-        let output = Command::new("git")
+        let output = git(&self.path)
             .args(["pull", "--rebase"])
-            .current_dir(&self.path)
             .output()
             .context("Failed to execute git pull --rebase")?;
 
@@ -174,9 +174,8 @@ impl GitRepo {
         if !in_progress {
             return Ok(false);
         }
-        let output = Command::new("git")
+        let output = git(&self.path)
             .args(["rebase", "--abort"])
-            .current_dir(&self.path)
             .output()
             .context("Failed to execute git rebase --abort")?;
         if !output.status.success() {
@@ -212,9 +211,8 @@ impl GitRepo {
     }
 
     fn run_push(&self, args: &[&str]) -> Result<()> {
-        let output = Command::new("git")
+        let output = git(&self.path)
             .args(args)
-            .current_dir(&self.path)
             .output()
             .context("Failed to execute git push")?;
 

@@ -2,6 +2,7 @@ use anyhow::Result;
 use std::fs;
 use std::path::Path;
 
+use crate::backends::{common, notes_guard};
 use crate::cli::UninitArgs;
 use crate::config::{HyprlayerConfig, get_current_repo_path};
 
@@ -15,6 +16,7 @@ fn remove_from_config(config_path: &Path, repo_key: &str) -> Result<()> {
 pub fn uninit(args: UninitArgs) -> Result<()> {
     let UninitArgs { force, config } = args;
     let current_repo = get_current_repo_path()?;
+    super::detect::ensure_cwd_outside_guard(&current_repo, "uninit")?;
     let thoughts_dir = current_repo.join("thoughts");
 
     let config_path = config.path()?;
@@ -36,8 +38,15 @@ pub fn uninit(args: UninitArgs) -> Result<()> {
     }
 
     if thoughts_dir.exists() {
+        let guarded = notes_guard::is_guard(&thoughts_dir);
+        if guarded {
+            common::remove_links_in(&thoughts_dir)?;
+        }
         let searchable_dir = thoughts_dir.join("searchable");
-        if searchable_dir.exists() {
+        // A link goes with `thoughts/` below; `chmod -R` could change the folder behind it.
+        let linked =
+            fs::symlink_metadata(&searchable_dir).is_ok_and(|metadata| metadata.is_symlink());
+        if searchable_dir.exists() && !linked {
             #[cfg(unix)]
             {
                 let _ = std::process::Command::new("chmod")
@@ -48,6 +57,11 @@ pub fn uninit(args: UninitArgs) -> Result<()> {
             fs::remove_dir_all(&searchable_dir)?;
         }
         fs::remove_dir_all(&thoughts_dir)?;
+        if guarded {
+            println!(
+                "Left `/thoughts/` in this repository's info/exclude, because another worktree may need it."
+            );
+        }
     }
 
     if is_mapped && config_path.exists() {

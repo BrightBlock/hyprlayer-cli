@@ -51,7 +51,8 @@ Ask in [Discord](https://discord.gg/QFyX2FVkZM), or open an issue.
 
 `cargo build` and `cargo test`. Read [CONTRIBUTING.md](CONTRIBUTING.md) first:
 your first pull request asks you to sign the [CLA](CLA.md). The orchestration
-validator and agent bundles are documented in [docs/](docs/).
+validator, agent bundles and [notes links on Windows](docs/thoughts-on-windows.md)
+are documented in [docs/](docs/).
 
 Inspired by [HumanLayer](https://humanlayer.dev). Licensed under
 [AGPL-3.0](LICENSE).

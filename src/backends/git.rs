@@ -5,7 +5,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use super::common::FilesystemDirs;
-use super::{BackendContext, StatusReport, ThoughtsBackend, common};
+use super::{BackendContext, StatusReport, ThoughtsBackend, common, notes_guard};
 use crate::config::expand_path;
 use crate::git_ops::GitRepo;
 use crate::hooks;
@@ -226,9 +226,33 @@ fn find_files_following_symlinks(
     Ok(files)
 }
 
+/// Keeps `.ignore`, which may be the person's own.
+fn clear_except_ignore(search_dir: &Path) -> Result<()> {
+    for entry in fs::read_dir(search_dir)? {
+        let entry = entry?;
+        if entry.file_name() == ".ignore" {
+            continue;
+        }
+        let kind = entry.file_type()?;
+        if kind.is_dir() {
+            fs::remove_dir_all(entry.path())?;
+        } else if kind.is_symlink() {
+            common::remove_link_if_present(&entry.path())?;
+        } else {
+            fs::remove_file(entry.path())?;
+        }
+    }
+    Ok(())
+}
+
 fn create_search_directory(thoughts_dir: &Path) -> Result<()> {
     let search_dir = thoughts_dir.join("searchable");
+    let guarded = notes_guard::is_guard(thoughts_dir);
 
+    // Never opened when it's a link: clearing or `chmod -R` would reach the folder behind it.
+    if fs::symlink_metadata(&search_dir).is_ok_and(|metadata| metadata.is_symlink()) {
+        common::remove_link_if_present(&search_dir)?;
+    }
     if search_dir.exists() {
         #[cfg(unix)]
         {
@@ -237,10 +261,17 @@ fn create_search_directory(thoughts_dir: &Path) -> Result<()> {
                 .arg(&search_dir)
                 .output();
         }
-        fs::remove_dir_all(&search_dir)?;
+        if guarded {
+            clear_except_ignore(&search_dir)?;
+        } else {
+            fs::remove_dir_all(&search_dir)?;
+        }
     }
 
     fs::create_dir_all(&search_dir)?;
+    if guarded {
+        notes_guard::keep_searchable(thoughts_dir);
+    }
 
     let mut visited = HashSet::new();
     let all_files = find_files_following_symlinks(thoughts_dir, thoughts_dir, &mut visited)?;

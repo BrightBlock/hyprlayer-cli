@@ -2,7 +2,7 @@ use anyhow::Result;
 use colored::Colorize;
 use std::path::MAIN_SEPARATOR_STR as SEP;
 
-use crate::backends::{self, BackendContext};
+use crate::backends::{self, BackendContext, common};
 use crate::cli::StatusArgs;
 use crate::config::{BackendConfig, get_current_repo_path};
 
@@ -70,6 +70,9 @@ pub fn status(args: StatusArgs) -> Result<()> {
     let report = backend.status(&ctx)?;
     for line in report.lines {
         println!("{}", line);
+    }
+    for warning in common::junction_warnings(&current_repo) {
+        println!("\n{warning}");
     }
 
     Ok(())
