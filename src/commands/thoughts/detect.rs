@@ -62,6 +62,17 @@ pub fn ensure_cwd_outside_content_root(
     }
 }
 
+/// Error out inside `thoughts/`, where the guard repo would be taken for the code repo.
+pub fn ensure_cwd_outside_guard(cwd: &Path, command: &str) -> Result<()> {
+    match crate::backends::notes_guard::checkout_guarding(cwd) {
+        Some(checkout) => Err(anyhow::anyhow!(
+            "Refusing to run `hyprlayer thoughts {command}` from inside `thoughts/`. Run it from {}.",
+            checkout.display()
+        )),
+        None => Ok(()),
+    }
+}
+
 fn recursive_run_error(command: &str, root: &Path) -> anyhow::Error {
     anyhow::anyhow!(
         "Refusing to run `hyprlayer thoughts {command}` from inside your thoughts \

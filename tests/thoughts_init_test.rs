@@ -401,3 +401,139 @@ fn search_copies_go_when_the_project_changes_and_stay_when_it_does_not() {
     assert_eq!(read(&copy), "only copy\n");
     assert!(warned(&out), "kept a file without saying so");
 }
+
+/// What the guards look like, as the desktop app would leave them.
+fn add_guard(f: &Fixture) {
+    let thoughts = f.code.join("thoughts");
+    git(&f.profile, &thoughts, &["init", "--quiet"]);
+    write(&f.thoughts(".git").join("info").join("exclude"), "*\n");
+    write(&f.thoughts(".git").join("index.lock"), "kept\n");
+    write(&exclude_file(f), "/thoughts/\n");
+}
+
+fn exclude_file(f: &Fixture) -> PathBuf {
+    f.code.join(".git").join("info").join("exclude")
+}
+
+fn run_thoughts(f: &Fixture, cwd: &Path, args: &[&str]) -> Output {
+    let mut all = vec!["thoughts"];
+    all.extend_from_slice(args);
+    all.extend_from_slice(&["--config-file", f.config.to_str().unwrap()]);
+    run_in(&f.profile, cwd, &all)
+}
+
+#[test]
+fn a_guarded_setup_is_repaired_and_moved_without_losing_its_guard() {
+    let f = fixture();
+    f.init_ok("one", &[]);
+    add_guard(&f);
+    write(&f.thoughts("searchable").join(".ignore"), "!*\n");
+    unlink(&f.thoughts("global"));
+
+    f.init_ok("one", &[]);
+    f.assert_linked_to("one");
+    let out = f.init("two", &["--force"]);
+    assert!(out.status.success(), "{}", stderr(&out));
+
+    f.assert_linked_to("two");
+    assert!(!String::from_utf8_lossy(&out.stdout).contains("old notes"));
+    assert_eq!(read(&f.thoughts(".git").join("index.lock")), "kept\n");
+    assert_eq!(read(&exclude_file(&f)), "/thoughts/\n");
+}
+
+#[test]
+fn a_real_repo_in_thoughts_belongs_to_the_person() {
+    let f = fixture();
+    let thoughts = f.code.join("thoughts");
+    std::fs::create_dir(&thoughts).unwrap();
+    git(&f.profile, &thoughts, &["init", "--quiet"]);
+    git(
+        &f.profile,
+        &thoughts,
+        &["commit", "--quiet", "--allow-empty", "-m", "mine"],
+    );
+
+    f.init_ok("code", &[]);
+
+    assert_eq!(std::fs::read_dir(&thoughts).unwrap().count(), 1);
+    assert!(!f.init("code", &["--force"]).status.success());
+}
+
+#[test]
+fn commands_refuse_to_run_from_inside_a_guarded_thoughts_folder() {
+    let f = fixture();
+    f.init_ok("code", &[]);
+    add_guard(&f);
+    let inside = f.code.join("thoughts");
+
+    for args in [
+        &["init", "--yes", "--directory", "x"][..],
+        &["sync"],
+        &["uninit", "--force"],
+    ] {
+        let out = run_thoughts(&f, &inside, args);
+        assert!(!out.status.success(), "{args:?} ran");
+        assert!(stderr(&out).contains("from inside `thoughts/`"), "{args:?}");
+    }
+    assert!(!f.thoughts(".git").join("hooks").join("pre-commit").exists());
+    assert!(!inside.join("thoughts").exists());
+    f.assert_linked_to("code");
+}
+
+#[test]
+fn uninit_removes_the_guard_and_leaves_the_notes_and_the_exclude_line() {
+    let f = fixture();
+    f.init_ok("code", &[]);
+    let notes = write_notes(&f, "code", "sam");
+    add_guard(&f);
+
+    let out = run_thoughts(&f, &f.code, &["uninit"]);
+
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert!(String::from_utf8_lossy(&out.stdout).contains("info/exclude"));
+    assert!(!f.code.join("thoughts").exists());
+    assert_eq!(read(&exclude_file(&f)), "/thoughts/\n");
+    assert_notes(&notes);
+}
+
+#[test]
+fn sync_keeps_a_guarded_searchable_open_to_ripgrep_and_the_persons_own_ignore_file() {
+    let f = fixture();
+    f.init_ok("code", &[]);
+    write_notes(&f, "code", "sam");
+    add_guard(&f);
+    let ignore = f.thoughts("searchable").join(".ignore");
+    let copy = f.thoughts("searchable").join("shared").join("plan.md");
+
+    assert!(run_thoughts(&f, &f.code, &["sync"]).status.success());
+    assert_eq!(read(&ignore), "!*\n");
+    assert!(copy.exists());
+
+    write(&ignore, "drafts/\n");
+    write(&f.thoughts("searchable").join("stale.md"), "stale\n");
+    assert!(run_thoughts(&f, &f.code, &["sync"]).status.success());
+    assert_eq!(read(&ignore), "drafts/\n");
+    assert!(copy.exists() && !f.thoughts("searchable").join("stale.md").exists());
+}
+
+#[cfg(not(windows))]
+#[test]
+fn symlinked_notes_get_no_guards() {
+    let f = fixture();
+    let before = read(&exclude_file(&f));
+    f.init_ok("one", &[]);
+    write_notes(&f, "one", "sam");
+    assert!(run_thoughts(&f, &f.code, &["sync"]).status.success());
+    f.init_ok("one", &[]);
+    f.init_ok("two", &["--force"]);
+    assert!(run_thoughts(&f, &f.code, &["sync"]).status.success());
+
+    let out = run_thoughts(&f, &f.code, &["status"]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert!(!String::from_utf8_lossy(&out.stdout).contains("Warning"));
+
+    assert_eq!(read(&exclude_file(&f)), before);
+    assert!(!f.thoughts(".git").exists());
+    assert!(!f.thoughts("searchable").join(".ignore").exists());
+    assert!(!f.code.join(".git").join("hyprlayer-notes-check").exists());
+}

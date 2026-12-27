@@ -33,6 +33,7 @@ pub fn init(args: InitArgs) -> Result<()> {
     } = args;
 
     let current_repo = get_current_repo_path()?;
+    super::detect::ensure_cwd_outside_guard(&current_repo, "init")?;
 
     if backend == Some(BackendKind::Notion) && api_token_env.is_some() {
         return Err(anyhow::anyhow!(
@@ -73,6 +74,8 @@ pub fn init(args: InitArgs) -> Result<()> {
     if let Some(thoughts) = hyprlayer_config.thoughts.as_ref() {
         super::detect::ensure_cwd_outside_thoughts_repo(thoughts, &current_repo, "init")?;
     }
+
+    swap_or_protect_junctions(&current_repo, hyprlayer_config.thoughts.as_ref(), &profile);
 
     let orphaned = hyprlayer_config.thoughts_mut().find_orphaned_mappings();
     if !orphaned.is_empty() {
@@ -228,6 +231,7 @@ fn init_non_interactive(
 
         super::detect::ensure_cwd_outside_thoughts_repo(thoughts, &current_repo, "init")?;
     }
+    swap_or_protect_junctions(&current_repo, hyprlayer_config.thoughts.as_ref(), &profile);
 
     let thoughts_dir = current_repo.join("thoughts");
     let kept = match hyprlayer_config.thoughts.as_ref() {
@@ -322,7 +326,7 @@ fn init_non_interactive(
                 print_already_configured();
                 return Ok(());
             }
-            // Foreign already returned above.
+            ThoughtsState::Foreign => return leave_foreign_thoughts(&thoughts_dir, force),
             _ => {}
         }
     }
@@ -777,7 +781,15 @@ fn thoughts_state(
     user: &str,
     mapped_name: Option<&str>,
 ) -> Result<ThoughtsState> {
-    match common::inspect_thoughts_dir(&current_repo.join("thoughts"))? {
+    let thoughts_dir = current_repo.join("thoughts");
+    // A notes repo nobody has used yet looks like an unfinished guard.
+    if backend
+        .filesystem_content_root()
+        .is_some_and(|root| common::same_path(&root, &thoughts_dir))
+    {
+        return Ok(ThoughtsState::Foreign);
+    }
+    match common::inspect_thoughts_dir(&thoughts_dir)? {
         ThoughtsDir::Foreign => return Ok(ThoughtsState::Foreign),
         ThoughtsDir::Absent => return Ok(ThoughtsState::Unfinished),
         ThoughtsDir::Ours { .. } => {}
@@ -810,6 +822,28 @@ fn thoughts_state(
     })
 }
 
+/// Runs before any early return, so a setup that needs no repair is swapped or guarded too.
+fn swap_or_protect_junctions(
+    current_repo: &Path,
+    thoughts: Option<&ThoughtsConfig>,
+    profile: &Option<String>,
+) {
+    let notes_root = thoughts.and_then(|t| {
+        let backend = if profile.is_some() {
+            t.resolve_dirs(profile).backend
+        } else {
+            // The repo may be mapped to a profile with its own notes.
+            t.effective_config_for(&current_repo.display().to_string())
+                .backend
+        };
+        backend.filesystem_content_root()
+    });
+    if let Some(root) = &notes_root {
+        common::swap_junctions_for_symlinks(current_repo, root);
+    }
+    common::protect_existing_junctions(current_repo, notes_root.as_deref());
+}
+
 fn print_already_configured() {
     println!(
         "{}",
@@ -824,7 +858,9 @@ fn leave_foreign_thoughts(thoughts_dir: &Path, force: bool) -> Result<()> {
     }
     println!(
         "{}",
-        "`thoughts/` holds files hyprlayer didn't make, skipping.".bright_black()
+        "`thoughts/` holds files hyprlayer didn't make, skipping. To link your notes, move them \
+         elsewhere and run init again."
+            .bright_black()
     );
     Ok(())
 }
@@ -931,6 +967,10 @@ fn resolve_content_root(
     // Refuse before any writes if the repo being initialized is at/inside
     // the resolved thoughts root, regardless of prior config or backend.
     super::detect::ensure_cwd_outside_content_root(&root, current_repo, "init")?;
+    let thoughts_dir = current_repo.join("thoughts");
+    if common::same_path(&root, &thoughts_dir) {
+        return Err(common::foreign_thoughts_error(&thoughts_dir));
+    }
     Ok(root)
 }
 

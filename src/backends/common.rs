@@ -5,6 +5,8 @@ use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 
+use super::notes_guard;
+
 /// Build the `KEY=VALUE` pair to pass as `<cli> mcp add -e <pair>`.
 ///
 /// `Command::new` does not invoke a shell, and `claude mcp add -e` stores its
@@ -102,7 +104,11 @@ pub fn inspect_thoughts_dir(thoughts_dir: &Path) -> Result<ThoughtsDir> {
         }
         if kind.is_symlink() {
             has_links = true;
-        } else if !(kind.is_dir() && (name == "searchable" || is_half_made_link(&entry.path()))) {
+        } else if !(kind.is_dir()
+            && (name == "searchable"
+                || is_half_made_link(&entry.path())
+                || (name == ".git" && notes_guard::is_guard(thoughts_dir))))
+        {
             return Ok(ThoughtsDir::Foreign);
         }
     }
@@ -183,6 +189,18 @@ pub fn setup_symlinks_into(root: &Path, code_repo: &Path, dirs: &FilesystemDirs)
         ThoughtsDir::Foreign => return Err(foreign_thoughts_error(&thoughts_dir)),
     }
 
+    if same_path(root, &thoughts_dir) {
+        return Err(foreign_thoughts_error(&thoughts_dir));
+    }
+
+    let mut protected = false;
+    let mut protect = || {
+        if !protected {
+            notes_guard::protect(code_repo, Some(root))?;
+            protected = true;
+        }
+        Ok(())
+    };
     let links = thoughts_links(root, code_repo, dirs);
     let obsolete = obsolete_links(&thoughts_dir, root, dirs, &links)?;
     let moved = links.iter().any(|(link, target)| {
@@ -191,7 +209,9 @@ pub fn setup_symlinks_into(root: &Path, code_repo: &Path, dirs: &FilesystemDirs)
 
     for (link, target) in &links {
         if !link_points_to(link, target) {
-            replace_link(target, link)?;
+            replace_link(target, link, &mut |target, new| {
+                create_link(target, new, &mut protect)
+            })?;
         }
     }
     for link in &obsolete {
@@ -277,7 +297,10 @@ fn clear_search_copies(dir: &Path) -> bool {
         let path = entry.path();
         if kind.is_dir() {
             cleared &= clear_search_copies(&path);
-        } else if kind.is_file() && !is_system_file(&entry.file_name()) {
+        } else if kind.is_file()
+            && !is_system_file(&entry.file_name())
+            && entry.file_name() != ".ignore"
+        {
             cleared &= has_another_name(&path) && fs::remove_file(&path).is_ok();
         }
     }
@@ -299,7 +322,11 @@ fn has_another_name(file: &Path) -> bool {
 }
 
 /// Makes the new link before moving the old one, so a failure keeps what worked.
-fn replace_link(target: &Path, link: &Path) -> Result<()> {
+fn replace_link(
+    target: &Path,
+    link: &Path,
+    make: &mut dyn FnMut(&Path, &Path) -> Result<()>,
+) -> Result<()> {
     let sibling = |prefix: &str| {
         let mut name = OsString::from(prefix);
         name.push(link.file_name().unwrap_or_default());
@@ -316,8 +343,11 @@ fn replace_link(target: &Path, link: &Path) -> Result<()> {
     }
     remove_link_if_present(&old)?;
 
-    create_link(target, &new)
-        .with_context(|| format!("Failed to link {} to {}", link.display(), target.display()))?;
+    if let Err(error) = make(target, &new) {
+        let _ = remove_link_if_present(&new);
+        return Err(error)
+            .with_context(|| format!("Failed to link {} to {}", link.display(), target.display()));
+    }
 
     let replacing = match fs::symlink_metadata(link) {
         Ok(metadata) if metadata.is_symlink() => true,
@@ -325,14 +355,19 @@ fn replace_link(target: &Path, link: &Path) -> Result<()> {
         Err(error) if error.kind() == io::ErrorKind::NotFound => false,
         Err(error) => return Err(error.into()),
     };
-    if replacing {
-        fs::rename(link, &old)?;
-    }
-    if let Err(error) = fs::rename(&new, link) {
+    let swapped = (|| {
         if replacing {
-            fs::rename(&old, link)?;
+            fs::rename(link, &old)?;
         }
-        return Err(error).with_context(|| format!("Failed to create {}", link.display()));
+        fs::rename(&new, link).inspect_err(|_| {
+            if replacing {
+                let _ = fs::rename(&old, link);
+            }
+        })
+    })();
+    if let Err(error) = swapped {
+        let _ = remove_link_if_present(&new);
+        return Err(error).with_context(|| format!("Failed to replace {}", link.display()));
     }
     remove_link_if_present(&old)
 }
@@ -345,7 +380,7 @@ pub fn foreign_thoughts_error(thoughts_dir: &Path) -> anyhow::Error {
 }
 
 /// Removes the link itself, never what it points to.
-fn remove_link_if_present(link: &Path) -> Result<()> {
+pub fn remove_link_if_present(link: &Path) -> Result<()> {
     let metadata = match fs::symlink_metadata(link) {
         Ok(metadata) => metadata,
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
@@ -374,20 +409,14 @@ fn remove_link_if_present(link: &Path) -> Result<()> {
 }
 
 #[cfg(unix)]
-fn create_link(target: &Path, link: &Path) -> Result<()> {
-    Ok(std::os::unix::fs::symlink(target, link)?)
+fn create_link(target: &Path, link: &Path, _protect: &mut dyn FnMut() -> Result<()>) -> Result<()> {
+    Ok(make_symlink(target, link)?)
 }
 
+/// The one place that picks the link type: a junction only if Windows refuses a symlink.
 #[cfg(windows)]
-fn create_link(target: &Path, link: &Path) -> Result<()> {
-    // Junctions need no privilege, but only reach local drives.
-    let local = windows_volume::is_local(target);
-    let result = if local {
-        create_junction(target, link)
-    } else {
-        std::os::windows::fs::symlink_dir(target, link)
-    };
-    let Err(error) = result else {
+fn create_link(target: &Path, link: &Path, protect: &mut dyn FnMut() -> Result<()>) -> Result<()> {
+    let Err(error) = make_symlink(target, link) else {
         return Ok(());
     };
 
@@ -401,17 +430,165 @@ fn create_link(target: &Path, link: &Path) -> Result<()> {
         });
     }
     // ERROR_PRIVILEGE_NOT_HELD
-    if !local && error.raw_os_error() == Some(1314) {
+    if error.raw_os_error() != Some(1314) {
+        return Err(error.into());
+    }
+    if !windows_volume::is_local(target) {
         let drive = windows_volume::root_of(target).unwrap_or_else(|| target.to_path_buf());
         return Err(error).with_context(|| {
             format!(
                 "{} isn't a local drive, so linking to it needs Developer Mode (Settings > \
-                 System > For developers). Turn it on and run init again.",
+                 System > For developers). Turn it on, then run `hyprlayer thoughts init` again.",
                 drive.display()
             )
         });
     }
-    Err(error.into())
+    protect().context(
+        "Windows refused a symlink, and a junction isn't safe here. Turn on Developer Mode \
+         (Settings > System > For developers) or fix the cause below, then run \
+         `hyprlayer thoughts init` again",
+    )?;
+    Ok(create_junction(target, link)?)
+}
+
+#[cfg(windows)]
+fn is_junction(path: &Path) -> bool {
+    junction::get_target(path).is_ok()
+}
+
+#[cfg(not(windows))]
+fn is_junction(_path: &Path) -> bool {
+    false
+}
+
+/// Once Developer Mode is on, real symlinks end the risk; until then the junctions stay.
+pub fn swap_junctions_for_symlinks(code_repo: &Path, notes_root: &Path) {
+    let thoughts_dir = code_repo.join("thoughts");
+    // A linked `thoughts/` would put the swap inside someone else's folder.
+    if !fs::symlink_metadata(&thoughts_dir).is_ok_and(|metadata| metadata.is_dir()) {
+        return;
+    }
+    let Ok(entries) = fs::read_dir(&thoughts_dir) else {
+        return;
+    };
+    let junctions: Vec<_> = entries
+        .flatten()
+        .map(|entry| entry.path())
+        .filter(|path| is_junction(path))
+        .collect();
+    for link in junctions {
+        if let Err(error) = swap_junction(&link, notes_root) {
+            let refused = error
+                .downcast_ref::<io::Error>()
+                .is_some_and(|error| error.raw_os_error() == Some(1314));
+            if refused {
+                return;
+            }
+            eprintln!(
+                "{}",
+                format!("Warning: kept the junction {}. {error:#}", link.display()).yellow()
+            );
+        }
+    }
+}
+
+fn is_inside(path: &Path, root: &Path) -> bool {
+    path.starts_with(plain_path(root))
+        || matches!(
+            (fs::canonicalize(path), fs::canonicalize(root)),
+            (Ok(path), Ok(root)) if path.starts_with(&root)
+        )
+}
+
+fn swap_junction(link: &Path, notes_root: &Path) -> Result<()> {
+    let name = link.file_name().unwrap_or_default().to_string_lossy();
+    // A crash mid-swap can leave a second junction under a temporary name.
+    if let Some(real_name) = name.strip_prefix(OLD_LINK) {
+        let current = link.with_file_name(real_name);
+        if fs::symlink_metadata(&current).is_ok() {
+            return remove_link_if_present(link);
+        }
+        fs::rename(link, &current)?;
+        return swap_junction(&current, notes_root);
+    }
+    if name.starts_with(NEW_LINK) {
+        return remove_link_if_present(link);
+    }
+    let Some(target) = stored_target(link).map(|target| plain_path(&target)) else {
+        return Ok(());
+    };
+    // A junction to anywhere else is one the person made.
+    if !is_inside(&target, notes_root) {
+        return Ok(());
+    }
+    if !target.is_dir() {
+        anyhow::bail!("The folder it points to isn't there");
+    }
+    replace_link(&target, link, &mut |target, new| {
+        make_symlink(target, new)?;
+        // Followed on purpose: a symlink that can't be opened mustn't replace a working junction.
+        if !link_points_to(new, target) || !fs::metadata(new)?.is_dir() {
+            anyhow::bail!("The symlink made to replace it doesn't work");
+        }
+        Ok(())
+    })
+}
+
+fn make_symlink(target: &Path, link: &Path) -> io::Result<()> {
+    #[cfg(windows)]
+    return std::os::windows::fs::symlink_dir(target, link);
+    #[cfg(not(windows))]
+    return std::os::unix::fs::symlink(target, link);
+}
+
+/// Guards junctions that are already there; if it can't, it warns and leaves them alone.
+pub fn protect_existing_junctions(code_repo: &Path, notes_root: Option<&Path>) {
+    if !has_junction(code_repo) {
+        return;
+    }
+    if let Err(error) = notes_guard::protect(code_repo, notes_root) {
+        eprintln!("{}", junction_warning(&format!("{error:#}")));
+    }
+}
+
+/// The same warnings for `status`, which only looks and never writes.
+pub fn junction_warnings(code_repo: &Path) -> Vec<String> {
+    if !has_junction(code_repo) {
+        return Vec::new();
+    }
+    let problems = notes_guard::problems(code_repo);
+    if problems.is_empty() {
+        return problems;
+    }
+    vec![junction_warning(&problems.join("\n"))]
+}
+
+fn has_junction(code_repo: &Path) -> bool {
+    let thoughts_dir = code_repo.join("thoughts");
+    is_junction(&thoughts_dir)
+        || fs::read_dir(&thoughts_dir)
+            .is_ok_and(|entries| entries.flatten().any(|entry| is_junction(&entry.path())))
+}
+
+fn junction_warning(problem: &str) -> String {
+    format!(
+        "Warning: Git commands in this repository could delete your notes. {problem}\n\
+         To use real symlinks instead, turn on Developer Mode (Settings > System > For \
+         developers), then run `hyprlayer thoughts init` again."
+    )
+    .yellow()
+    .to_string()
+}
+
+/// Unlinks everything in `thoughts/` first, so its guard never goes while a junction remains.
+pub fn remove_links_in(thoughts_dir: &Path) -> Result<()> {
+    for entry in fs::read_dir(thoughts_dir)? {
+        let entry = entry?;
+        if entry.file_type()?.is_symlink() {
+            remove_link_if_present(&entry.path())?;
+        }
+    }
+    Ok(())
 }
 
 #[cfg(windows)]

@@ -3,7 +3,8 @@ use std::fs;
 #[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+
+use crate::backends::notes_guard::git;
 
 const HOOK_VERSION: &str = "2";
 
@@ -64,9 +65,8 @@ fn remove_our_hook(hooks_dir: &Path, name: &str) -> Result<bool> {
 /// message on stderr — we must not blindly join its empty stdout to the
 /// caller path (that creates a stray `hooks/` directory).
 fn get_hooks_dir(repo_path: &Path) -> Result<Option<PathBuf>> {
-    let output = Command::new("git")
+    let output = git(repo_path)
         .args(["rev-parse", "--git-common-dir"])
-        .current_dir(repo_path)
         .output()
         .context("Failed to find git directory")?;
 
@@ -182,6 +182,7 @@ fi
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::process::Command;
     use tempfile::TempDir;
 
     /// Running setup against a non-git directory must NOT create a spurious
