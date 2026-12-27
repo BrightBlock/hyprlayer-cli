@@ -3276,6 +3276,7 @@ pub(crate) fn bundle_set_status_json(config: &crate::config::HyprlayerConfig) ->
         ],
         "providers": providers,
         "conflicts": bundle_conflicts(desired, &kept),
+        "edited": edits::edited_in_place(),
         "assetsVersion": config.agents_installed_version,
         "pinnedVersion": config.agents_pinned_version,
         "desiredVersion": desired,
@@ -3365,8 +3366,8 @@ pub(crate) fn print_bundle_set_status(config: &crate::config::HyprlayerConfig) {
     let edited = edits::edited_in_place();
     if !edited.is_empty() {
         println!("  Agent files you edited in place:");
-        for path in &edited {
-            println!("    {}", path.display());
+        for edit in &edited {
+            println!("    {}", edit.path);
         }
         println!(
             "  The next repair or upgrade saves them in agent-backups and puts Hyprlayer's copies back."

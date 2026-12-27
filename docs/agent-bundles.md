@@ -72,6 +72,19 @@ and `antigravity`, each `linked` when every folder it reads is healthy.
 | `~/.agents/skills` | Codex, OpenCode, Antigravity |
 | `~/.codex/skills`, `~/.codex/agents` | Codex |
 
+`edited` lists files edited in place and files added inside an installed skill
+folder, or `[]`:
+
+```json
+"edited": [{ "path": "/Users/me/.claude/agents/herald.md", "affects": ["claude"] }]
+```
+
+`affects` names every provider that reads the edited copy. A skill that several
+folders share is listed once, with all their readers. A file that can't be read
+is listed too, since it can't be proven unchanged. Ask with `--read-only`:
+without it, the startup checks may already have saved and replaced the edit, and
+the list is then empty. See [Your edits are kept](#your-edits-are-kept).
+
 A healthy junction that Windows refuses to follow over ssh is judged by its
 stored target, so it still counts as linked.
 

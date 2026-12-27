@@ -610,6 +610,71 @@ fn status_lists_files_edited_in_place_without_writing() {
     }
 }
 
+#[test]
+fn status_json_names_each_edited_file_and_every_provider_that_reads_it() {
+    for kind in [Kind::Symlink, Kind::HardLink] {
+        let sandbox = Sandbox::on_an_old_version(kind);
+        let edited = || {
+            let out = sandbox.ok(&["ai", "status", "--json", "--read-only"]);
+            let status: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+            status["edited"].clone()
+        };
+        let entry = |live: &str, affects: &[&str]| serde_json::json!({ "path": sandbox.path(live), "affects": affects });
+        assert_eq!(edited(), serde_json::json!([]));
+
+        sandbox.edit(".claude/agents/a.md", "my a\n");
+        sandbox.edit(".codex/agents/a.toml", "name = \"mine\"\n");
+        sandbox.edit(".codex/skills/review/SKILL.md", "my review\n");
+        sandbox.edit(".agents/skills/review/notes.txt", "my notes\n");
+        let before = files(&sandbox.home);
+        let everyone = ["claude", "codex", "opencode", "antigravity"];
+        assert_eq!(
+            edited(),
+            serde_json::json!([
+                entry(".claude/agents/a.md", &["claude"]),
+                entry(".claude/skills/review/SKILL.md", &everyone),
+                entry(".claude/skills/review/notes.txt", &everyone),
+                entry(".codex/agents/a.toml", &["codex"]),
+            ])
+        );
+        assert_eq!(files(&sandbox.home), before);
+
+        // Claude Code now reads a personal skill here, not the edited one.
+        fs::remove_file(sandbox.path(".claude/skills/review")).unwrap();
+        write(&sandbox.path(".claude/skills/review/SKILL.md"), "mine\n");
+        let shared = ["codex", "opencode", "antigravity"];
+        assert_eq!(
+            edited()[0],
+            entry(".agents/skills/review/SKILL.md", &shared)
+        );
+    }
+}
+
+#[test]
+fn status_json_lists_a_file_it_cannot_read_and_the_others() {
+    let sandbox = Sandbox::on_an_old_version(Kind::Symlink);
+    sandbox.edit(".claude/skills/review/notes.txt", "my notes\n");
+    let locked = sandbox.path(".claude/skills/review/SKILL.md");
+    fs::set_permissions(&locked, fs::Permissions::from_mode(0o000)).unwrap();
+
+    let out = sandbox.ok(&["ai", "status", "--json", "--read-only"]);
+
+    let status: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    let paths: Vec<_> = status["edited"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|edit| PathBuf::from(edit["path"].as_str().unwrap()))
+        .collect();
+    assert_eq!(
+        paths,
+        [
+            sandbox.path(".claude/skills/review/SKILL.md"),
+            sandbox.path(".claude/skills/review/notes.txt"),
+        ]
+    );
+}
+
 /// Only a download replaces a version with a fresh copy of itself.
 #[test]
 #[ignore = "downloads the 1.6.5 and 1.6.4 bundles from GitHub"]

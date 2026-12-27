@@ -38,6 +38,40 @@ fn own_digests(generation: &Path, harness: &str) -> Option<KnownDigests> {
     (manifest.harness == harness).then(|| known_bundle_digests([manifest.files.as_slice()]))
 }
 
+enum Entry {
+    Folder(Vec<std::ffi::OsString>),
+    File(Vec<u8>),
+    Other,
+}
+
+/// Follows no links. `None` if nothing is there.
+fn read_entry(path: &Path) -> Result<Option<Entry>> {
+    let failed = || format!("Failed to read {}", path.display());
+    let metadata = match fs::symlink_metadata(path) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error).with_context(failed),
+    };
+    if metadata_is_link(&metadata) {
+        return Ok(Some(Entry::Other));
+    }
+    if metadata.is_dir() {
+        let mut names = Vec::new();
+        for entry in fs::read_dir(path).with_context(failed)? {
+            let name = entry.with_context(failed)?.file_name();
+            // Written by the OS just for looking at the folder.
+            if name != ".DS_Store" && name != "Thumbs.db" {
+                names.push(name);
+            }
+        }
+        return Ok(Some(Entry::Folder(names)));
+    }
+    if metadata.is_file() {
+        return Ok(Some(Entry::File(fs::read(path).with_context(failed)?)));
+    }
+    Ok(Some(Entry::Other))
+}
+
 /// Edits at or below one store path, judged by that generation's own manifest.
 /// Without a usable one, all but the `known` bytes count, or nothing if `None`.
 pub(super) fn store_edits(
@@ -74,35 +108,22 @@ pub(super) fn store_edits(
     let mut edits = Vec::new();
     let mut pending = vec![(path.to_path_buf(), inside)];
     while let Some((path, inside)) = pending.pop() {
-        let metadata = match fs::symlink_metadata(&path) {
-            Ok(metadata) => metadata,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
-            Err(error) => {
-                return Err(error).with_context(|| format!("Failed to inspect {}", path.display()));
+        let bytes = match read_entry(&path) {
+            Ok(None) => continue,
+            Ok(Some(Entry::Folder(names))) => {
+                pending.extend(names.iter().map(|n| (path.join(n), inside.join(n))));
+                continue;
             }
+            Ok(Some(Entry::File(bytes))) => Some(bytes),
+            Ok(Some(Entry::Other)) => None,
+            // Status lists what it can't prove unchanged; saving must stop.
+            Err(_) if known.is_none() => None,
+            Err(error) => return Err(error),
         };
-        let is_link = metadata_is_link(&metadata);
-        if metadata.is_dir() && !is_link {
-            let failed = || format!("Failed to read {}", path.display());
-            for entry in fs::read_dir(&path).with_context(failed)? {
-                let name = entry.with_context(failed)?.file_name();
-                // Written by the OS just for looking at the folder.
-                if name != ".DS_Store" && name != "Thumbs.db" {
-                    pending.push((path.join(&name), inside.join(&name)));
-                }
-            }
-            continue;
-        }
         // The generation itself is a link: replacing it drops no bytes.
         if inside.as_os_str().is_empty() {
             continue;
         }
-        let bytes = match metadata.is_file() && !is_link {
-            true => Some(
-                fs::read(&path).with_context(|| format!("Failed to read {}", path.display()))?,
-            ),
-            false => None,
-        };
         if !is_ours(&inside, bytes.as_deref()) {
             edits.push(StoreEdit {
                 path,
@@ -277,33 +298,49 @@ fn save_edits(
     )))
 }
 
+#[derive(Debug, serde::Serialize)]
+pub(super) struct Edited {
+    pub(super) path: String,
+    affects: Vec<&'static str>,
+}
+
 /// Installed files whose store copy was edited, one path each. Reads only.
-pub(super) fn edited_in_place() -> Vec<PathBuf> {
+pub(super) fn edited_in_place() -> Vec<Edited> {
     let (Ok(store_root), Ok(roots)) = (agent_store_root(), farm_roots()) else {
         return Vec::new();
     };
     // By store path: three folders share each skill.
-    let mut found = BTreeMap::new();
-    for entry in roots
-        .iter()
-        .filter_map(|root| fs::read_dir(root).ok())
-        .flatten()
-        .flatten()
-    {
-        let live = entry.path();
-        let Some(target) = store_target(&live, &store_root) else {
-            continue;
-        };
-        for edit in store_edits(&target, &store_root, None).unwrap_or_default() {
-            let below = edit.path.strip_prefix(&target).unwrap_or(Path::new(""));
-            let shown = match below.as_os_str().is_empty() {
-                true => live.clone(),
-                false => live.join(below),
+    let mut found: BTreeMap<PathBuf, (PathBuf, BTreeSet<&str>)> = BTreeMap::new();
+    for (root, (_, affects)) in roots.iter().zip(FARM_READERS) {
+        for entry in fs::read_dir(root).into_iter().flatten().flatten() {
+            let live = entry.path();
+            let Some(target) = store_target(&live, &store_root) else {
+                continue;
             };
-            found.entry(edit.path).or_insert(shown);
+            for edit in store_edits(&target, &store_root, None).unwrap_or_default() {
+                let below = edit.path.strip_prefix(&target).unwrap_or(Path::new(""));
+                let shown = match below.as_os_str().is_empty() {
+                    true => live.clone(),
+                    false => live.join(below),
+                };
+                let (_, readers) = found
+                    .entry(edit.path)
+                    .or_insert_with(|| (shown, BTreeSet::new()));
+                readers.extend(affects);
+            }
         }
     }
-    let mut paths: Vec<PathBuf> = found.into_values().collect();
-    paths.sort();
-    paths
+    let mut found: Vec<_> = found.into_values().collect();
+    found.sort();
+    found
+        .into_iter()
+        .map(|(path, readers)| Edited {
+            path: path.display().to_string(),
+            affects: PROVIDERS
+                .iter()
+                .map(|(id, _)| *id)
+                .filter(|id| readers.contains(id))
+                .collect(),
+        })
+        .collect()
 }
