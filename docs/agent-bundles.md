@@ -19,10 +19,18 @@ matching Omarchy's mixed-directory convention: Hyprlayer creates the native
 directory and links each named entry into it without replacing unrelated
 skills or agents. Claude skills go to `~/.claude/skills`; Codex-compatible
 skills go to both `~/.agents/skills` and `~/.codex/skills`, as Omarchy does;
-custom agents go to each harness's `agents` directory. Windows uses directory
-junctions where a directory symlink is unavailable, while file entries remain
-symlinks. If Windows does not permit file symlinks, setup stops with Developer
-Mode/elevation guidance instead of silently creating divergent copies.
+custom agents go to each harness's `agents` directory.
+
+Windows refuses symlinks without Developer Mode or elevation. Directory entries
+then become junctions and file entries hard links: one file under two names, so
+never a copy that drifts. A hard link can't cross drives; if the store and the
+harness folder are on different ones, setup stops with Developer Mode/elevation
+guidance.
+
+A hard link looks like an ordinary file. Hyprlayer treats one as its own only
+when it is the same file as one of the same name in the store, so an editor that
+saves by replacing the file makes it yours. Editing it in place changes the
+store's copy, which `hyprlayer ai reinstall` downloads again.
 
 ## Choosing a version
 

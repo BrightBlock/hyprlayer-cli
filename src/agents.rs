@@ -1323,7 +1323,43 @@ fn absolute_link_target(link: &Path) -> Result<PathBuf> {
     }
 }
 
+/// Never true of a link: `same-file` would follow it to someone else's file.
+fn is_same_plain_file(path: &Path, other: &Path) -> bool {
+    let plain = |path: &Path| {
+        fs::symlink_metadata(path)
+            .is_ok_and(|metadata| metadata.is_file() && !metadata_is_link(&metadata))
+    };
+    plain(path) && plain(other) && same_file::is_same_file(path, other).unwrap_or(false)
+}
+
+/// Ours only under the store's name for it, in any version or crash leftover.
+fn is_store_hard_link(path: &Path, store_root: &Path) -> bool {
+    let (Some(name), Ok(entries)) = (path.file_name(), fs::read_dir(store_root)) else {
+        return false;
+    };
+    entries.flatten().any(|entry| {
+        let mut generation = entry.path();
+        if entry
+            .file_name()
+            .to_string_lossy()
+            .starts_with(".hyprlayer-activation-")
+        {
+            generation.push("previous");
+        }
+        [AgentTool::Claude.harness_slug(), CODEX_HARNESS]
+            .iter()
+            .any(|harness| {
+                ["agents", "skills"].iter().any(|kind| {
+                    is_same_plain_file(path, &generation.join(harness).join(kind).join(name))
+                })
+            })
+    })
+}
+
 fn link_targets_store(link: &Path, store_root: &Path) -> bool {
+    if fs::symlink_metadata(link).is_ok_and(|metadata| !metadata_is_link(&metadata)) {
+        return is_store_hard_link(link, store_root);
+    }
     if let (Ok(target), Ok(store)) = (fs::canonicalize(link), fs::canonicalize(store_root)) {
         return target.starts_with(store);
     }
@@ -1340,7 +1376,8 @@ fn link_targets_store(link: &Path, store_root: &Path) -> bool {
 }
 
 fn link_targets_exactly(link: &Path, target: &Path) -> bool {
-    absolute_link_target(link).is_ok_and(|actual| actual == target)
+    is_same_plain_file(link, target)
+        || absolute_link_target(link).is_ok_and(|actual| actual == target)
         || matches!(
             (fs::canonicalize(link), fs::canonicalize(target)),
             (Ok(actual), Ok(expected)) if actual == expected
@@ -1400,20 +1437,35 @@ fn create_managed_link(target: &Path, link: &Path, kind: ManagedLinkKind) -> Res
             .ok_or_else(|| anyhow::anyhow!("Link path has no parent: {}", link.display()))?;
         match kind {
             ManagedLinkKind::File => std::os::windows::fs::symlink_file(target, link)
+                .or_else(|error| match error.raw_os_error() {
+                    // A hard link needs no privilege, but only works within one drive.
+                    Some(1314) => fs::hard_link(target, link).map_err(|_| error),
+                    _ => Err(error),
+                })
                 .map_err(|error| anyhow::anyhow!(windows_file_symlink_error(&error, parent)))
                 .with_context(|| {
                     format!("Failed to link {} to {}", link.display(), target.display())
                 }),
             ManagedLinkKind::Directory => match std::os::windows::fs::symlink_dir(target, link) {
                 Ok(()) => Ok(()),
-                Err(error) if error.raw_os_error() == Some(1314) => junction::create(target, link)
-                    .with_context(|| {
-                        format!(
-                            "Failed to create directory junction {} -> {}",
-                            link.display(),
-                            target.display()
-                        )
-                    }),
+                Err(error) if error.raw_os_error() == Some(1314) => {
+                    let absent = fs::symlink_metadata(link)
+                        .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound);
+                    junction::create(target, link)
+                        .inspect_err(|_| {
+                            // Its leftover empty folder would block restoring what was here.
+                            if absent {
+                                let _ = fs::remove_dir(link);
+                            }
+                        })
+                        .with_context(|| {
+                            format!(
+                                "Failed to create directory junction {} -> {}",
+                                link.display(),
+                                target.display()
+                            )
+                        })
+                }
                 Err(error) => Err(error).with_context(|| {
                     format!("Failed to link {} to {}", link.display(), target.display())
                 }),
@@ -1422,10 +1474,10 @@ fn create_managed_link(target: &Path, link: &Path, kind: ManagedLinkKind) -> Res
     }
 }
 
-fn remove_managed_link(path: &Path) -> Result<()> {
+fn remove_managed_link(path: &Path, target: &Path) -> Result<()> {
     let metadata = fs::symlink_metadata(path)
         .with_context(|| format!("Failed to inspect link {}", path.display()))?;
-    if !metadata_is_link(&metadata) {
+    if !metadata_is_link(&metadata) && !is_same_plain_file(path, target) {
         anyhow::bail!("Refusing to unlink non-link path {}", path.display());
     }
     remove_link_no_follow(path, &metadata)
@@ -1686,6 +1738,8 @@ fn plan_link_farm(
     logical_prefix: &str,
     store_root: &Path,
     known: &BTreeMap<String, BTreeSet<String>>,
+    // A replaced generation leaves hard links on the old copy.
+    relink_hard_links: bool,
 ) -> Result<FarmPlan> {
     let mut desired = BTreeMap::new();
     if let (Some(layout_source), Some(target_source)) = (layout_source, target_source) {
@@ -1751,6 +1805,16 @@ fn plan_link_farm(
                     });
                 }
             }
+            Ok(_) if link_targets_store(&link, store_root) => {
+                if relink_hard_links || !link_targets_exactly(&link, target) {
+                    changes.push(FarmChange::Link {
+                        live: link,
+                        target: target.clone(),
+                        preflight_target: preflight_target.clone(),
+                        kind: *kind,
+                    });
+                }
+            }
             Ok(_) => {
                 if legacy_entry_is_owned(&link, &logical, known)? {
                     changes.push(FarmChange::Link {
@@ -1792,9 +1856,7 @@ fn plan_link_farm(
                 continue;
             }
             let path = entry.path();
-            let metadata = fs::symlink_metadata(&path)
-                .with_context(|| format!("Failed to inspect {}", path.display()))?;
-            if metadata_is_link(&metadata) && link_targets_store(&path, store_root) {
+            if link_targets_store(&path, store_root) {
                 changes.push(FarmChange::Remove {
                     live: path,
                     logical: format!("{logical_prefix}/{name}"),
@@ -1836,7 +1898,7 @@ fn allocate_preflight_path(parent: &Path) -> Result<PathBuf> {
 fn preflight_managed_link(target: &Path, parent: &Path, kind: ManagedLinkKind) -> Result<()> {
     let candidate = allocate_preflight_path(parent)?;
     create_managed_link(target, &candidate, kind)?;
-    remove_managed_link(&candidate)
+    remove_managed_link(&candidate, target)
         .context("The agent-link preflight succeeded but its temporary link could not be removed")
 }
 
@@ -1900,7 +1962,15 @@ fn reconcile_link_farm(
     store_root: &Path,
     known: &BTreeMap<String, BTreeSet<String>>,
 ) -> Result<SyncReport> {
-    let plan = plan_link_farm(source, source, dest, logical_prefix, store_root, known)?;
+    let plan = plan_link_farm(
+        source,
+        source,
+        dest,
+        logical_prefix,
+        store_root,
+        known,
+        false,
+    )?;
     let mut transaction = ActivationTransaction::default();
     if plan.active {
         transaction.ensure_dir(dest)?;
@@ -2311,6 +2381,7 @@ fn install_claude_bundle_set_with_failure(
         "skills",
         store_root,
         &claude_known,
+        prepared.staged.is_some(),
     )?;
     let claude_agents = plan_link_farm(
         Some(&prepared.claude_layout.join("agents")),
@@ -2319,6 +2390,7 @@ fn install_claude_bundle_set_with_failure(
         "agents",
         store_root,
         &claude_known,
+        prepared.staged.is_some(),
     )?;
     let codex_agents = plan_link_farm(
         Some(&prepared.codex_layout.join("agents")),
@@ -2327,6 +2399,7 @@ fn install_claude_bundle_set_with_failure(
         "agents",
         store_root,
         &codex_known,
+        prepared.staged.is_some(),
     )?;
     let codex_skills = plan_link_farm(
         Some(&prepared.claude_layout.join("skills")),
@@ -2335,6 +2408,7 @@ fn install_claude_bundle_set_with_failure(
         "skills",
         store_root,
         &claude_known,
+        prepared.staged.is_some(),
     )?;
     let codex_native_skills = plan_link_farm(
         Some(&prepared.claude_layout.join("skills")),
@@ -2343,6 +2417,7 @@ fn install_claude_bundle_set_with_failure(
         "skills",
         store_root,
         &claude_known,
+        prepared.staged.is_some(),
     )?;
     let root_files = plan_claude_root_files(
         &prepared.claude_layout,
@@ -2530,10 +2605,7 @@ fn link_farm_matches(source: &Path, dest: &Path, store_root: &Path) -> bool {
 
     for (name, target) in &desired {
         let link = dest.join(name);
-        let Ok(metadata) = fs::symlink_metadata(&link) else {
-            return false;
-        };
-        if !metadata_is_link(&metadata) || !link_targets_exactly(&link, target) {
+        if !link_targets_exactly(&link, target) {
             return false;
         }
     }
@@ -2546,11 +2618,7 @@ fn link_farm_matches(source: &Path, dest: &Path, store_root: &Path) -> bool {
             return false;
         };
         let path = entry.path();
-        let Ok(metadata) = fs::symlink_metadata(&path) else {
-            return false;
-        };
-        if metadata_is_link(&metadata)
-            && link_targets_store(&path, store_root)
+        if link_targets_store(&path, store_root)
             && !entry
                 .file_name()
                 .to_str()
@@ -2653,6 +2721,7 @@ pub(crate) fn repair_bundle_set_links(version: &str) -> Result<Option<usize>> {
         "skills",
         &store_root,
         &claude_known,
+        false,
     )?;
     let claude_agents = plan_link_farm(
         Some(&stored.claude.join("agents")),
@@ -2661,6 +2730,7 @@ pub(crate) fn repair_bundle_set_links(version: &str) -> Result<Option<usize>> {
         "agents",
         &store_root,
         &claude_known,
+        false,
     )?;
     let codex_agents = plan_link_farm(
         Some(&stored.codex.join("agents")),
@@ -2669,6 +2739,7 @@ pub(crate) fn repair_bundle_set_links(version: &str) -> Result<Option<usize>> {
         "agents",
         &store_root,
         &codex_known,
+        false,
     )?;
     let codex_skills = plan_link_farm(
         Some(&stored.claude.join("skills")),
@@ -2677,6 +2748,7 @@ pub(crate) fn repair_bundle_set_links(version: &str) -> Result<Option<usize>> {
         "skills",
         &store_root,
         &claude_known,
+        false,
     )?;
     let codex_native_skills = plan_link_farm(
         Some(&stored.claude.join("skills")),
@@ -2685,6 +2757,7 @@ pub(crate) fn repair_bundle_set_links(version: &str) -> Result<Option<usize>> {
         "skills",
         &store_root,
         &claude_known,
+        false,
     )?;
 
     let mut transaction = ActivationTransaction::default();
