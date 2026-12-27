@@ -4,6 +4,7 @@ use dialoguer::{Confirm, Input, Select, theme::ColorfulTheme};
 use std::fs;
 use std::path::{Path, PathBuf};
 
+use crate::backends::common::{self, FilesystemDirs, ThoughtsDir};
 use crate::backends::{self, BackendContext};
 use crate::cli::InitArgs;
 use crate::config::{
@@ -94,12 +95,28 @@ pub fn init(args: InitArgs) -> Result<()> {
 
     hyprlayer_config.thoughts_mut().validate_profile(&profile)?;
 
-    if !check_existing_setup(&current_repo, force)? {
-        return Ok(());
-    }
+    let kept = match check_existing_setup(
+        &current_repo,
+        hyprlayer_config.thoughts.as_ref(),
+        &profile,
+        backend,
+        force,
+    )? {
+        Rerun::Stop => return Ok(()),
+        Rerun::Fresh => None,
+        Rerun::Retry(kept) => Some(kept),
+    };
+    let profile = profile.or_else(|| kept.as_ref().and_then(|k| k.profile.clone()));
 
     let existing_profile = hyprlayer_config.thoughts_mut().resolve_dirs(&profile);
     let backend_kind = resolve_backend_interactive(backend, existing_profile.backend.kind())?;
+
+    let thoughts_dir = current_repo.join("thoughts");
+    if backend_kind.uses_filesystem()
+        && common::inspect_thoughts_dir(&thoughts_dir)? == ThoughtsDir::Foreign
+    {
+        return leave_foreign_thoughts(&thoughts_dir, force);
+    }
 
     require_git_repo_for_filesystem_backend(&current_repo, backend_kind)?;
 
@@ -124,6 +141,10 @@ pub fn init(args: InitArgs) -> Result<()> {
         let repos_path = content_root.join(repos_dir);
         fs::create_dir_all(&repos_path)?;
 
+        let directory = kept
+            .and_then(|k| k.name)
+            .filter(|name| repos_path.join(name).is_dir())
+            .or(directory);
         select_or_create_directory(&repos_path, &current_repo, directory)?
     } else {
         let default_name = get_repo_name_from_path(&current_repo);
@@ -209,19 +230,33 @@ fn init_non_interactive(
     }
 
     let thoughts_dir = current_repo.join("thoughts");
-    if thoughts_dir.exists() && !force {
-        println!(
-            "{}",
-            "Thoughts already configured for this repository, skipping.".bright_black()
-        );
-        return Ok(());
-    }
+    let kept = match hyprlayer_config.thoughts.as_ref() {
+        Some(thoughts)
+            if !force
+                && common::inspect_thoughts_dir(&thoughts_dir)?
+                    == (ThoughtsDir::Ours { has_links: true }) =>
+        {
+            Some(kept_setup(thoughts, &current_repo, &profile))
+        }
+        _ => None,
+    };
+    let profile = profile.or_else(|| kept.as_ref().and_then(|k| k.profile.clone()));
 
     let existing_profile = hyprlayer_config.thoughts_mut().resolve_dirs(&profile);
     let prior_kind = existing_profile.backend.kind();
     let backend_kind = backend_flag.unwrap_or(prior_kind);
 
-    require_git_repo_for_filesystem_backend(&current_repo, backend_kind)?;
+    // Notion and Anytype have no links to repair.
+    if !backend_kind.uses_filesystem() && thoughts_dir.exists() && !force {
+        print_already_configured();
+        return Ok(());
+    }
+    // Before the backend is built, so missing flags can't turn a skip into an error.
+    if backend_kind.uses_filesystem()
+        && common::inspect_thoughts_dir(&thoughts_dir)? == ThoughtsDir::Foreign
+    {
+        return leave_foreign_thoughts(&thoughts_dir, force);
+    }
 
     // When the kind is unchanged, preserve existing variant fields so flags
     // can be applied as overrides. When the kind switches, build a fresh
@@ -276,7 +311,22 @@ fn init_non_interactive(
     }
 
     let resolved = hyprlayer_config.thoughts_mut().resolve_dirs(&profile);
-    let mapped_name = sanitize_directory_name(&directory);
+    let mapped_name = kept
+        .and_then(|k| k.name)
+        .unwrap_or_else(|| sanitize_directory_name(&directory));
+
+    if backend_kind.uses_filesystem() {
+        let user = &hyprlayer_config.thoughts_mut().user;
+        match thoughts_state(&current_repo, &resolved.backend, user, Some(&mapped_name))? {
+            ThoughtsState::Finished if !force => {
+                print_already_configured();
+                return Ok(());
+            }
+            // Foreign already returned above.
+            _ => {}
+        }
+    }
+    require_git_repo_for_filesystem_backend(&current_repo, backend_kind)?;
 
     if backend_kind.uses_filesystem() {
         let content_root = resolve_content_root(&resolved.backend, &current_repo, force)?;
@@ -676,17 +726,165 @@ fn prompt_for_username(theme: &ColorfulTheme, existing_user: &str) -> Result<Str
     }
 }
 
-fn check_existing_setup(current_repo: &Path, force: bool) -> Result<bool> {
+/// The mapping a re-run keeps over what it was asked for.
+#[derive(Debug)]
+struct Kept {
+    name: Option<String>,
+    profile: Option<String>,
+}
+
+/// The repo's own mapping, else the project its `shared` link already uses.
+fn kept_setup(thoughts: &ThoughtsConfig, current_repo: &Path, profile: &Option<String>) -> Kept {
+    let mapping = thoughts
+        .repo_mappings
+        .get(&current_repo.display().to_string());
+    let profile = profile.clone().or_else(|| {
+        mapping
+            .and_then(RepoMapping::profile)
+            .filter(|name| thoughts.profiles.contains_key(*name))
+            .map(str::to_string)
+    });
+    let name = mapping.map(|m| m.repo().to_string()).or_else(|| {
+        let backend = thoughts.resolve_dirs(&profile).backend;
+        let repos_path = backend
+            .filesystem_content_root()?
+            .join(backend.filesystem_repos_dir()?);
+        linked_project(&current_repo.join("thoughts"), &repos_path)
+    });
+    Kept { name, profile }
+}
+
+fn linked_project(thoughts_dir: &Path, repos_path: &Path) -> Option<String> {
+    let target = common::stored_target(&thoughts_dir.join("shared"))?;
+    let project = target.parent()?;
+    if !target.exists() || !common::same_path(project.parent()?, repos_path) {
+        return None;
+    }
+    project.file_name()?.to_str().map(str::to_string)
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum ThoughtsState {
+    Unfinished,
+    Finished,
+    Foreign,
+}
+
+/// Decides from what `thoughts/` holds, not from the folder existing.
+fn thoughts_state(
+    current_repo: &Path,
+    backend: &BackendConfig,
+    user: &str,
+    mapped_name: Option<&str>,
+) -> Result<ThoughtsState> {
+    match common::inspect_thoughts_dir(&current_repo.join("thoughts"))? {
+        ThoughtsDir::Foreign => return Ok(ThoughtsState::Foreign),
+        ThoughtsDir::Absent => return Ok(ThoughtsState::Unfinished),
+        ThoughtsDir::Ours { .. } => {}
+    }
+    let current = match (
+        backend.filesystem_content_root(),
+        backend.filesystem_repos_dir(),
+        match backend {
+            BackendConfig::Git(g) => Some(g.global_dir.as_str()),
+            BackendConfig::Obsidian(o) => Some(o.global_dir.as_str()),
+            BackendConfig::Notion(_) | BackendConfig::Anytype(_) => None,
+        },
+        mapped_name,
+    ) {
+        (Some(root), Some(repos_dir), Some(global_dir), Some(mapped_name)) => {
+            let dirs = FilesystemDirs {
+                repos_dir,
+                global_dir,
+                user,
+                mapped_name,
+            };
+            common::thoughts_links_are_current(&root, current_repo, &dirs)
+        }
+        _ => false,
+    };
+    Ok(if current {
+        ThoughtsState::Finished
+    } else {
+        ThoughtsState::Unfinished
+    })
+}
+
+fn print_already_configured() {
+    println!(
+        "{}",
+        "Thoughts already configured for this repository, skipping.".bright_black()
+    );
+}
+
+/// A repo's own `thoughts/` is skipped, so the repo can still be added.
+fn leave_foreign_thoughts(thoughts_dir: &Path, force: bool) -> Result<()> {
+    if force {
+        return Err(common::foreign_thoughts_error(thoughts_dir));
+    }
+    println!(
+        "{}",
+        "`thoughts/` holds files hyprlayer didn't make, skipping.".bright_black()
+    );
+    Ok(())
+}
+
+enum Rerun {
+    Stop,
+    Fresh,
+    Retry(Kept),
+}
+
+fn check_existing_setup(
+    current_repo: &Path,
+    thoughts: Option<&ThoughtsConfig>,
+    profile: &Option<String>,
+    backend_flag: Option<BackendKind>,
+    force: bool,
+) -> Result<Rerun> {
     let thoughts_dir = current_repo.join("thoughts");
-    if !thoughts_dir.exists() || force {
-        return Ok(true);
+    if force {
+        return Ok(Rerun::Fresh);
+    }
+
+    let kept = thoughts.map(|t| kept_setup(t, current_repo, profile));
+    let existing = thoughts.zip(kept.as_ref()).map(|(t, k)| {
+        let backend = t.resolve_dirs(&k.profile).backend;
+        (backend, t.user.as_str(), k.name.as_deref())
+    });
+    let filesystem = backend_flag
+        .or_else(|| existing.as_ref().map(|(backend, ..)| backend.kind()))
+        .is_none_or(|kind| kind.uses_filesystem());
+
+    let configured = if filesystem {
+        match &existing {
+            Some((backend, user, name)) => {
+                thoughts_state(current_repo, backend, user, *name)? == ThoughtsState::Finished
+            }
+            None => false,
+        }
+    } else {
+        thoughts_dir.exists()
+    };
+
+    if !configured {
+        let retrying =
+            common::inspect_thoughts_dir(&thoughts_dir)? == (ThoughtsDir::Ours { has_links: true });
+        return Ok(match kept {
+            Some(kept) if retrying => Rerun::Retry(kept),
+            _ => Rerun::Fresh,
+        });
     }
 
     let reconfigure = Confirm::with_theme(&ColorfulTheme::default())
         .with_prompt("Already configured for this repository. Reconfigure?")
         .default(false)
         .interact()?;
-    Ok(reconfigure)
+    Ok(if reconfigure {
+        Rerun::Fresh
+    } else {
+        Rerun::Stop
+    })
 }
 
 fn resolve_content_root(
