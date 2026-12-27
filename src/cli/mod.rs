@@ -138,11 +138,8 @@ impl Cli {
         matches!(
             self,
             Cli::Ai {
-                command: AiCommands::Status(AiStatusArgs {
-                    read_only: true,
-                    ..
-                })
-            }
+                command: AiCommands::Status(args)
+            } if args.changes_nothing()
         )
     }
 

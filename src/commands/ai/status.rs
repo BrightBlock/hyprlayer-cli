@@ -7,10 +7,12 @@ use crate::cli::AiStatusArgs;
 use crate::config::HyprlayerConfig;
 
 pub fn status(args: AiStatusArgs) -> Result<()> {
+    let read_only = args.changes_nothing();
     let AiStatusArgs {
         json,
-        read_only,
+        choice,
         config,
+        ..
     } = args;
     let config_path = config.path()?;
 
@@ -21,8 +23,16 @@ pub fn status(args: AiStatusArgs) -> Result<()> {
     }
     .unwrap_or_default();
 
+    let mut chosen = hyprlayer_config.clone();
+    choice.apply_to(&mut chosen)?;
+    let desired = chosen.desired_assets_version();
+    let flags = choice.flags(&config)?;
+    if choice.is_given() {
+        crate::agents::require_downloaded(desired, &flags)?;
+    }
+
     if json {
-        let mut value = crate::agents::bundle_set_status_json(&hyprlayer_config);
+        let mut value = crate::agents::bundle_set_status_json(&hyprlayer_config, desired);
         if let Some(map) = value.as_object_mut() {
             map.insert(
                 "agentsInstalledSha".to_string(),
@@ -44,7 +54,7 @@ pub fn status(args: AiStatusArgs) -> Result<()> {
         return Ok(());
     }
 
-    crate::agents::print_bundle_set_status(&hyprlayer_config);
+    crate::agents::print_bundle_set_status(&hyprlayer_config, desired, &flags);
     print_bundle_freshness(&hyprlayer_config);
 
     println!();
@@ -97,7 +107,7 @@ mod tests {
     #[test]
     fn status_json_reports_version_fields() {
         let config = config_with(Some("1.5.9"), Some("1.5.9"));
-        let value = crate::agents::bundle_set_status_json(&config);
+        let value = crate::agents::bundle_set_status_json(&config, config.desired_assets_version());
 
         assert_eq!(value["agentTool"], "Claude + Codex");
         assert_eq!(value["assetsVersion"], "1.5.9");
@@ -108,7 +118,7 @@ mod tests {
     #[test]
     fn status_json_reports_both_platforms() {
         let config = config_with(Some("1.6.0"), None);
-        let value = crate::agents::bundle_set_status_json(&config);
+        let value = crate::agents::bundle_set_status_json(&config, config.desired_assets_version());
         let platforms = value["platforms"].as_array().unwrap();
         assert_eq!(platforms.len(), 2);
         assert_eq!(platforms[0]["id"], "claude");
@@ -121,7 +131,7 @@ mod tests {
     fn status_json_reports_an_unversioned_config_as_null() {
         // A config written before 1.6.0 records a SHA and no version.
         let config = config_with(None, None);
-        let value = crate::agents::bundle_set_status_json(&config);
+        let value = crate::agents::bundle_set_status_json(&config, config.desired_assets_version());
 
         assert_eq!(value["assetsVersion"], serde_json::Value::Null);
         assert_eq!(value["pinnedVersion"], serde_json::Value::Null);
