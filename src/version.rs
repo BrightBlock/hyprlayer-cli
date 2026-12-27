@@ -387,17 +387,20 @@ fn should_notify(current: &str, latest_for_method: Option<&str>) -> bool {
 /// never delays the next legitimately-stale refresh.
 fn ensure_bundle_set_in(cfg: &mut config::HyprlayerConfig, now: i64) -> bool {
     let desired = cfg.desired_assets_version().to_string();
-    if !cfg.assets_need_refresh() && agents::bundle_set_is_installed(&desired) {
-        return false;
+    let listed = cfg.agents_kept.len();
+    let kept = agents::prune_kept(cfg);
+    let pruned = cfg.agents_kept.len() != listed;
+    if !cfg.assets_need_refresh() && agents::bundle_set_is_installed(&desired, &kept) {
+        return pruned;
     }
     let setup_backed_off = agent_setup_is_backed_off(cfg.last_agent_check, now);
 
     // A complete generation can repair a missing/repointed link farm without
     // touching the network. This also adopts a store installed before the
     // config existed.
-    match agents::repair_bundle_set_links(&desired) {
+    match agents::repair_bundle_set_links(&desired, &kept) {
         Ok(Some(changed)) => {
-            if agents::bundle_set_is_installed(&desired) {
+            if agents::bundle_set_is_installed(&desired, &kept) {
                 if changed > 0 {
                     eprintln!("Repaired Claude + Codex agent setup ({changed} changes).")
                 }
@@ -411,19 +414,19 @@ fn ensure_bundle_set_in(cfg: &mut config::HyprlayerConfig, now: i64) -> bool {
             // real ~/.agents/skills). Re-downloading identical bytes cannot
             // resolve that, and retrying on every command would be noisy.
             if setup_backed_off {
-                return false;
+                return pruned;
             }
             cfg.last_agent_check = Some(now);
             eprintln!(
                 "Claude + Codex agent setup remains incomplete because an existing path was left untouched. \
-                 Run 'hyprlayer ai status' for details, then 'hyprlayer ai reinstall' after resolving the collision."
+                 Run 'hyprlayer ai status' to list the conflicts, then settle each with 'hyprlayer ai resolve'."
             );
             return true;
         }
         Ok(None) => {}
         Err(error) => {
             if setup_backed_off {
-                return false;
+                return pruned;
             }
             eprintln!(
                 "Failed to repair Claude + Codex agent links: {error}. \
@@ -433,18 +436,18 @@ fn ensure_bundle_set_in(cfg: &mut config::HyprlayerConfig, now: i64) -> bool {
     }
 
     if setup_backed_off {
-        return false;
+        return pruned;
     }
 
     // Bump before the attempt so an offline machine retries at most daily.
     cfg.last_agent_check = Some(now);
     let had_install = agents::bundle_set_has_existing_install();
-    match agents::install_bundle_set(cfg.agents_pinned_version.as_deref(), true) {
+    match agents::install_bundle_set(cfg.agents_pinned_version.as_deref(), &kept, true) {
         Ok(outcome) => {
             if let Some(sha) = outcome.sha {
                 cfg.agents_installed_sha = Some(sha);
             }
-            if agents::bundle_set_is_installed(&desired) {
+            if agents::bundle_set_is_installed(&desired, &kept) {
                 if outcome.changed > 0 {
                     eprintln!(
                         "{} Claude + Codex agent files ({} links).",
@@ -456,7 +459,7 @@ fn ensure_bundle_set_in(cfg: &mut config::HyprlayerConfig, now: i64) -> bool {
             } else {
                 eprintln!(
                     "Claude + Codex bundles were downloaded, but an existing path prevented the full link set. \
-                     Run 'hyprlayer ai status' for details."
+                     Run 'hyprlayer ai status' to list the conflicts, then settle each with 'hyprlayer ai resolve'."
                 );
             }
         }

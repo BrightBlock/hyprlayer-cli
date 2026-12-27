@@ -543,6 +543,9 @@ pub struct HyprlayerConfig {
     /// be held back until it is fixed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub agents_pinned_version: Option<String>,
+    /// Paths where the person chose their own file over Hyprlayer's.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub agents_kept: Vec<String>,
     #[serde(default)]
     pub disable_update_check: bool,
     /// Enables silent startup auto-update for direct-swap install methods.
@@ -563,6 +566,7 @@ impl Default for HyprlayerConfig {
             agents_installed_sha: None,
             agents_installed_version: None,
             agents_pinned_version: None,
+            agents_kept: Vec::new(),
             disable_update_check: false,
             auto_update: false,
             thoughts: None,
@@ -681,6 +685,15 @@ struct VersionPeek {
 impl HyprlayerConfig {
     /// Load config from a file path, auto-migrating older shapes to v4.
     pub fn load(config_path: &Path) -> Result<Self> {
+        let (cfg, migrated) = Self::read(config_path)?;
+        if migrated {
+            cfg.save(config_path)?;
+        }
+        Ok(cfg)
+    }
+
+    /// `load` without writing a migrated config back.
+    pub fn read(config_path: &Path) -> Result<(Self, bool)> {
         let content = fs::read_to_string(config_path)
             .with_context(|| format!("Failed to read config file: {}", config_path.display()))?;
         let peek: VersionPeek =
@@ -708,10 +721,7 @@ impl HyprlayerConfig {
             v => return Err(anyhow::anyhow!("Unknown config version: {v}")),
         };
 
-        if version != 4 {
-            cfg.save(config_path)?;
-        }
-        Ok(cfg)
+        Ok((cfg, version != 4))
     }
 
     /// Save config to a file path.
@@ -881,6 +891,7 @@ impl HyprlayerConfig {
             // over: the first 1.6.0 run treats this as unknown and installs.
             agents_installed_version: None,
             agents_pinned_version: None,
+            agents_kept: Vec::new(),
             disable_update_check: v2.disable_update_check,
             auto_update: false,
             thoughts,
@@ -998,6 +1009,7 @@ mod tests {
             agents_installed_sha: Some("abc123def456".to_string()),
             agents_installed_version: Some("1.6.0".to_string()),
             agents_pinned_version: Some("1.5.9".to_string()),
+            agents_kept: Vec::new(),
             disable_update_check: true,
             auto_update: true,
             thoughts: Some(git_thoughts("~/thoughts", "repos", "global")),

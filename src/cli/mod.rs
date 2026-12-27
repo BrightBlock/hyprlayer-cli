@@ -77,6 +77,7 @@ impl Cli {
                 AiCommands::Status(_) => "ai.status",
                 AiCommands::Reinstall(_) => "ai.reinstall",
                 AiCommands::Versions(_) => "ai.versions",
+                AiCommands::Resolve(_) => "ai.resolve",
             },
             Cli::Storage { command } => match command {
                 StorageCommands::Info(_) => "storage.info",
@@ -130,7 +131,19 @@ impl Cli {
     }
 
     pub fn skip_dispatch_telemetry(&self) -> bool {
-        self.is_silent_spool_writer()
+        self.is_silent_spool_writer() || self.is_read_only()
+    }
+
+    fn is_read_only(&self) -> bool {
+        matches!(
+            self,
+            Cli::Ai {
+                command: AiCommands::Status(AiStatusArgs {
+                    read_only: true,
+                    ..
+                })
+            }
+        )
     }
 
     pub fn skip_startup_checks(&self) -> bool {
@@ -141,6 +154,14 @@ impl Cli {
         // would add latency or corrupt `compile`'s stdout, whose output *is*
         // the plan artifact. Skip them for the whole group.
         self.is_silent_spool_writer()
+            || self.is_read_only()
+            // The startup repair would change links before the choice is made.
+            || matches!(
+                self,
+                Cli::Ai {
+                    command: AiCommands::Resolve(_)
+                }
+            )
             || matches!(self, Cli::SelfUpdate(_))
             || matches!(self, Cli::Orchestrate { .. })
     }
@@ -196,6 +217,7 @@ impl Cli {
                 AiCommands::Status(a) => &a.config,
                 AiCommands::Reinstall(a) => &a.config,
                 AiCommands::Versions(a) => &a.config,
+                AiCommands::Resolve(a) => &a.config,
             }),
             Cli::Storage { command } => Some(match command {
                 StorageCommands::Info(a) => &a.config,
@@ -235,6 +257,7 @@ pub enum AiCommands {
     Status(AiStatusArgs),
     Reinstall(AiReinstallArgs),
     Versions(AiVersionsArgs),
+    Resolve(AiResolveArgs),
 }
 
 #[derive(Subcommand, Debug)]

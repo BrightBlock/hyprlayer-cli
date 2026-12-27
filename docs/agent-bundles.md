@@ -52,11 +52,47 @@ needs a newer CLI than the one running.
 startup, and its result is cached for an hour — repeated calls do not spend the
 unauthenticated rate-limit budget.
 
+## Status without side effects
+
+```bash
+hyprlayer ai status --json --read-only
+```
+
+Plain `ai status` runs the startup checks first, which can download and link the
+agent files. `--read-only` writes nothing at all.
+
+Besides `platforms`, the JSON lists `providers`: `claude`, `codex`, `opencode`
+and `antigravity`, each `linked` when every folder it reads is healthy.
+
+| Folder | Read by |
+|---|---|
+| `~/.claude/skills` | Claude Code, OpenCode |
+| `~/.claude/agents` | Claude Code |
+| `~/.agents/skills` | Codex, OpenCode, Antigravity |
+| `~/.codex/skills`, `~/.codex/agents` | Codex |
+
+A healthy junction that Windows refuses to follow over ssh is judged by its
+stored target, so it still counts as linked.
+
+## Conflicts
+
+A file, folder or link of yours at a name Hyprlayer ships is listed in
+`conflicts`. So is a whole link folder that is itself a link. You choose:
+
+```bash
+hyprlayer ai resolve --replace <path> --keep <path> [--no-backup] [--json]
+```
+
+`--replace` moves yours to `agent-backups/<time>/` in Hyprlayer's config folder
+and links ours; a linked folder moves only the link. `--keep` records the path
+in `agentsKept`: it counts as healthy and updates leave it alone until the file
+is gone or you replace it. Every choice in one call is applied, or none.
+
 ## Your edits are kept
 
 Installs never replace a personal file or an external link that occupies a
 managed name. They leave the collision in place, report the incomplete pair,
-and wait for you to resolve it. On the first store-mode install, exact
+and wait for you to resolve it (see [Conflicts](#conflicts)). On the first store-mode install, exact
 digest-matched copies from older Hyprlayer releases are migrated to links;
 anything modified is treated as personal and kept. The desktop presents
 store-backed agents as read-only System entries, so customizations are made by

@@ -17,6 +17,8 @@ On native Codex, these names have two resolution modes: normally, spawn the matc
 
 OpenCode always uses a persona-file fallback. Hyprlayer exposes the shared skills through `~/.claude/skills`, but OpenCode does not discover either custom-agent registry. With a Claude model, read `./.claude/agents/<name>.md` and then `~/.claude/agents/<name>.md`; with every other model, read `./.codex/agents/<name>.toml` and then `~/.codex/agents/<name>.toml`, carrying its `developer_instructions`. In either case, put those instructions into a generic OpenCode sub-agent prompt. The model family also selects the return transport: Claude models follow Claude behavior, while every other model follows Codex behavior. Follow `orchestration-runtime.md` for the corresponding in-band or file-mediated fan-out prompt contract.
 
+Antigravity reads the shared skills from `~/.agents/skills`. Hyprlayer installs no custom agents for it.
+
 ## Stage agents
 
 | Stage | Agent | What you get back |

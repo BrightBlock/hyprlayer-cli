@@ -214,7 +214,12 @@ impl AgentTool {
     /// selects which release asset to fetch and, because a pinned bundle may
     /// have been cut for a newer CLI than this one, is what
     /// `verify_pin_is_supported` gates on.
-    fn install(&self, pinned_version: Option<&str>, quiet: bool) -> Result<InstallOutcome> {
+    fn install(
+        &self,
+        pinned_version: Option<&str>,
+        kept: &BTreeSet<PathBuf>,
+        quiet: bool,
+    ) -> Result<InstallOutcome> {
         let dest = self.dest_dir()?;
 
         let staging = tempfile::tempdir().context("Failed to create a staging directory")?;
@@ -244,6 +249,7 @@ impl AgentTool {
             &codex_skills_dir()?,
             pinned_version,
             version,
+            kept,
             quiet,
         )?;
         if !quiet {
@@ -504,12 +510,13 @@ fn acquire_bundle_lock() -> Result<fs::File> {
 /// is changed.
 pub(crate) fn install_bundle_set(
     pinned_version: Option<&str>,
+    kept: &BTreeSet<PathBuf>,
     quiet: bool,
 ) -> Result<InstallOutcome> {
     let _lock = acquire_bundle_lock()?;
-    let mut outcome = AgentTool::Claude.install(pinned_version, quiet)?;
+    let mut outcome = AgentTool::Claude.install(pinned_version, kept, quiet)?;
     let desired = resolve_assets_version(pinned_version);
-    if bundle_set_is_installed(desired) {
+    if bundle_set_is_installed(desired, kept) {
         let removed = cleanup_retired_harnesses();
         if !quiet {
             for path in &removed {
@@ -1489,10 +1496,22 @@ struct PathMutation {
     installed: bool,
 }
 
+/// Undone in reverse: a moved folder link fits back only after its stand-in is gone.
+enum Undo {
+    Dir(PathBuf),
+    Path(PathMutation),
+    /// A replaced file renamed into the backup folder.
+    Moved {
+        from: PathBuf,
+        to: PathBuf,
+    },
+    /// A copy in the backup folder, its original still set aside.
+    Copied(PathBuf),
+}
+
 #[derive(Default)]
 struct ActivationTransaction {
-    mutations: Vec<PathMutation>,
-    created_dirs: Vec<PathBuf>,
+    log: Vec<Undo>,
 }
 
 impl ActivationTransaction {
@@ -1523,7 +1542,7 @@ impl ActivationTransaction {
             anyhow::bail!("Expected a directory at {}", path.display());
         }
         missing.reverse();
-        self.created_dirs.extend(missing);
+        self.log.extend(missing.into_iter().map(Undo::Dir));
         Ok(())
     }
 
@@ -1577,11 +1596,11 @@ impl ActivationTransaction {
             }
             return Err(error);
         }
-        self.mutations.push(PathMutation {
+        self.log.push(Undo::Path(PathMutation {
             live: live.to_path_buf(),
             backup_root,
             installed: true,
-        });
+        }));
         Ok(())
     }
 
@@ -1596,11 +1615,11 @@ impl ActivationTransaction {
             }
             return Err(error).with_context(|| format!("Failed to install {}", live.display()));
         }
-        self.mutations.push(PathMutation {
+        self.log.push(Undo::Path(PathMutation {
             live: live.to_path_buf(),
             backup_root,
             installed: true,
-        });
+        }));
         Ok(())
     }
 
@@ -1631,52 +1650,96 @@ impl ActivationTransaction {
         let Some(backup_root) = self.backup_existing(live)? else {
             return Ok(());
         };
-        self.mutations.push(PathMutation {
+        self.log.push(Undo::Path(PathMutation {
             live: live.to_path_buf(),
             backup_root: Some(backup_root),
             installed: false,
-        });
+        }));
         Ok(())
+    }
+
+    /// Puts what `remove_path` set aside at `live` into `to`, on any drive.
+    fn back_up(&mut self, live: &Path, to: &Path) -> Result<()> {
+        let aside = self
+            .log
+            .iter()
+            .find_map(|step| match step {
+                Undo::Path(mutation) if mutation.live == live && !mutation.installed => {
+                    mutation.backup_root.as_ref()
+                }
+                _ => None,
+            })
+            .map(|root| root.join("previous"))
+            .ok_or_else(|| anyhow::anyhow!("Nothing was set aside for {}", live.display()))?;
+        if let Some(parent) = to.parent() {
+            self.ensure_dir(parent)?;
+        }
+        if fs::rename(&aside, to).is_ok() {
+            self.log.push(Undo::Moved {
+                from: aside,
+                to: to.to_path_buf(),
+            });
+            return Ok(());
+        }
+        // Another drive. The original stays put until `commit`.
+        self.log.push(Undo::Copied(to.to_path_buf()));
+        copy_preserving(&aside, to)
+            .with_context(|| format!("Failed to back up {} to {}", live.display(), to.display()))
     }
 
     fn rollback(&mut self) -> Result<()> {
         let mut errors = Vec::new();
-        for mutation in self.mutations.iter().rev() {
-            if mutation.installed {
-                match fs::symlink_metadata(&mutation.live) {
-                    Ok(_) => {
-                        if let Err(error) = remove_path_no_follow(&mutation.live) {
-                            errors.push(format!("remove {}: {error:#}", mutation.live.display()));
+        for step in std::mem::take(&mut self.log).into_iter().rev() {
+            match step {
+                Undo::Dir(dir) => match fs::remove_dir(&dir) {
+                    Ok(()) => {}
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(error) if error.kind() == std::io::ErrorKind::DirectoryNotEmpty => {}
+                    Err(error) => errors.push(format!("remove {}: {error}", dir.display())),
+                },
+                Undo::Moved { from, to } => {
+                    if let Err(error) = fs::rename(&to, &from) {
+                        errors.push(format!("restore {}: {error}", to.display()));
+                    }
+                }
+                Undo::Copied(copy) => {
+                    if fs::symlink_metadata(&copy).is_ok()
+                        && let Err(error) = remove_path_no_follow(&copy)
+                    {
+                        errors.push(format!("remove {}: {error:#}", copy.display()));
+                    }
+                }
+                Undo::Path(mutation) => {
+                    if mutation.installed {
+                        match fs::symlink_metadata(&mutation.live) {
+                            Ok(_) => {
+                                if let Err(error) = remove_path_no_follow(&mutation.live) {
+                                    errors.push(format!(
+                                        "remove {}: {error:#}",
+                                        mutation.live.display()
+                                    ));
+                                }
+                            }
+                            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                            Err(error) => {
+                                errors.push(format!("inspect {}: {error}", mutation.live.display()))
+                            }
                         }
                     }
-                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-                    Err(error) => {
-                        errors.push(format!("inspect {}: {error}", mutation.live.display()))
+                    if let Some(root) = &mutation.backup_root {
+                        let backup = root.join("previous");
+                        if fs::symlink_metadata(&backup).is_ok()
+                            && let Err(error) = fs::rename(&backup, &mutation.live)
+                        {
+                            errors.push(format!("restore {}: {error}", mutation.live.display()));
+                        }
+                        if let Err(error) = fs::remove_dir(root) {
+                            errors.push(format!("clear {}: {error}", root.display()));
+                        }
                     }
                 }
             }
-            if let Some(root) = &mutation.backup_root {
-                let backup = root.join("previous");
-                if fs::symlink_metadata(&backup).is_ok()
-                    && let Err(error) = fs::rename(&backup, &mutation.live)
-                {
-                    errors.push(format!("restore {}: {error}", mutation.live.display()));
-                }
-                if let Err(error) = fs::remove_dir(root) {
-                    errors.push(format!("clear {}: {error}", root.display()));
-                }
-            }
         }
-        self.mutations.clear();
-        for dir in self.created_dirs.iter().rev() {
-            match fs::remove_dir(dir) {
-                Ok(()) => {}
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-                Err(error) if error.kind() == std::io::ErrorKind::DirectoryNotEmpty => {}
-                Err(error) => errors.push(format!("remove {}: {error}", dir.display())),
-            }
-        }
-        self.created_dirs.clear();
         if errors.is_empty() {
             Ok(())
         } else {
@@ -1685,8 +1748,12 @@ impl ActivationTransaction {
     }
 
     fn commit(mut self) {
-        for mutation in self.mutations.drain(..).rev() {
-            let Some(root) = mutation.backup_root else {
+        for step in self.log.drain(..).rev() {
+            let Undo::Path(PathMutation {
+                backup_root: Some(root),
+                ..
+            }) = step
+            else {
                 continue;
             };
             let backup = root.join("previous");
@@ -1709,6 +1776,54 @@ impl ActivationTransaction {
     }
 }
 
+/// Copies links as links and keeps permissions; every file is flushed.
+fn copy_preserving(from: &Path, to: &Path) -> Result<()> {
+    let metadata = fs::symlink_metadata(from)
+        .with_context(|| format!("Failed to inspect {}", from.display()))?;
+    if metadata_is_link(&metadata) {
+        let target = fs::read_link(from)
+            .with_context(|| format!("Failed to read link {}", from.display()))?;
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(target, to)?;
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::MetadataExt;
+            const FILE_ATTRIBUTE_DIRECTORY: u32 = 0x10;
+            if metadata.file_attributes() & FILE_ATTRIBUTE_DIRECTORY != 0 {
+                create_managed_link(&target, to, ManagedLinkKind::Directory)?;
+            } else {
+                std::os::windows::fs::symlink_file(target, to)?;
+            }
+        }
+        return Ok(());
+    }
+    if metadata.is_dir() {
+        fs::create_dir(to).with_context(|| format!("Failed to create {}", to.display()))?;
+        for entry in
+            fs::read_dir(from).with_context(|| format!("Failed to read {}", from.display()))?
+        {
+            let entry =
+                entry.with_context(|| format!("Failed to read an entry in {}", from.display()))?;
+            copy_preserving(&entry.path(), &to.join(entry.file_name()))?;
+        }
+    } else if metadata.is_file() {
+        let mut source =
+            fs::File::open(from).with_context(|| format!("Failed to read {}", from.display()))?;
+        let mut copy = OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .open(to)
+            .with_context(|| format!("Failed to create {}", to.display()))?;
+        std::io::copy(&mut source, &mut copy)?;
+        copy.sync_all()?;
+    } else {
+        anyhow::bail!("Unsupported filesystem entry at {}", from.display());
+    }
+    // Last, so a read-only folder can still be filled.
+    fs::set_permissions(to, metadata.permissions())
+        .with_context(|| format!("Failed to set permissions on {}", to.display()))
+}
+
 #[derive(Debug)]
 enum FarmChange {
     Link {
@@ -1729,8 +1844,29 @@ struct FarmPlan {
     active: bool,
     changes: Vec<FarmChange>,
     preserved: Vec<String>,
+    /// Paths left alone because they aren't ours, kept ones included.
+    conflicts: Vec<(PathBuf, ConflictKind)>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "lowercase")]
+pub(crate) enum ConflictKind {
+    File,
+    Folder,
+    Link,
+}
+
+fn conflict_kind(metadata: &fs::Metadata) -> ConflictKind {
+    if metadata_is_link(metadata) {
+        ConflictKind::Link
+    } else if metadata.is_dir() {
+        ConflictKind::Folder
+    } else {
+        ConflictKind::File
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn plan_link_farm(
     layout_source: Option<&Path>,
     target_source: Option<&Path>,
@@ -1740,6 +1876,7 @@ fn plan_link_farm(
     known: &BTreeMap<String, BTreeSet<String>>,
     // A replaced generation leaves hard links on the old copy.
     relink_hard_links: bool,
+    kept: &BTreeSet<PathBuf>,
 ) -> Result<FarmPlan> {
     let mut desired = BTreeMap::new();
     if let (Some(layout_source), Some(target_source)) = (layout_source, target_source) {
@@ -1769,16 +1906,22 @@ fn plan_link_farm(
             active: false,
             changes: Vec::new(),
             preserved: Vec::new(),
+            conflicts: Vec::new(),
         });
     }
     let active = match fs::symlink_metadata(dest) {
-        Ok(metadata) if metadata.is_dir() && !metadata_is_link(&metadata) => true,
-        Ok(_) => {
+        Ok(metadata)
+            if metadata.is_dir() && !metadata_is_link(&metadata) && !kept.contains(dest) =>
+        {
+            true
+        }
+        Ok(metadata) => {
             return Ok(FarmPlan {
                 dest: dest.to_path_buf(),
                 active: false,
                 changes: Vec::new(),
                 preserved: vec![logical_prefix.to_string()],
+                conflicts: vec![(dest.to_path_buf(), conflict_kind(&metadata))],
             });
         }
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => true,
@@ -1789,13 +1932,20 @@ fn plan_link_farm(
 
     let mut changes = Vec::new();
     let mut preserved = Vec::new();
+    let mut conflicts = Vec::new();
     for (name, (target, preflight_target, kind)) in &desired {
         let link = dest.join(name);
         let logical = Path::new(logical_prefix).join(name);
         match fs::symlink_metadata(&link) {
+            // Before any digest match: kept means untouched.
+            Ok(metadata) if kept.contains(&link) => {
+                preserved.push(logical.display().to_string());
+                conflicts.push((link, conflict_kind(&metadata)));
+            }
             Ok(metadata) if metadata_is_link(&metadata) => {
                 if !link_targets_store(&link, store_root) {
                     preserved.push(logical.display().to_string());
+                    conflicts.push((link, conflict_kind(&metadata)));
                 } else if !link_targets_exactly(&link, target) {
                     changes.push(FarmChange::Link {
                         live: link,
@@ -1815,7 +1965,7 @@ fn plan_link_farm(
                     });
                 }
             }
-            Ok(_) => {
+            Ok(metadata) => {
                 if legacy_entry_is_owned(&link, &logical, known)? {
                     changes.push(FarmChange::Link {
                         live: link,
@@ -1825,6 +1975,7 @@ fn plan_link_farm(
                     });
                 } else {
                     preserved.push(logical.display().to_string());
+                    conflicts.push((link, conflict_kind(&metadata)));
                 }
             }
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
@@ -1871,6 +2022,7 @@ fn plan_link_farm(
         active,
         changes,
         preserved,
+        conflicts,
     })
 }
 
@@ -1970,6 +2122,7 @@ fn reconcile_link_farm(
         store_root,
         known,
         false,
+        &BTreeSet::new(),
     )?;
     let mut transaction = ActivationTransaction::default();
     if plan.active {
@@ -2317,6 +2470,7 @@ fn install_claude_bundle_set(
     codex_skills_dest: &Path,
     pinned_version: Option<&str>,
     version: &str,
+    kept: &BTreeSet<PathBuf>,
     quiet: bool,
 ) -> Result<SyncReport> {
     install_claude_bundle_set_with_failure(
@@ -2328,6 +2482,7 @@ fn install_claude_bundle_set(
         codex_skills_dest,
         pinned_version,
         version,
+        kept,
         quiet,
         None,
     )
@@ -2343,6 +2498,7 @@ fn install_claude_bundle_set_with_failure(
     codex_skills_dest: &Path,
     pinned_version: Option<&str>,
     version: &str,
+    kept: &BTreeSet<PathBuf>,
     _quiet: bool,
     failure: Option<ActivationBoundary>,
 ) -> Result<SyncReport> {
@@ -2382,6 +2538,7 @@ fn install_claude_bundle_set_with_failure(
         store_root,
         &claude_known,
         prepared.staged.is_some(),
+        kept,
     )?;
     let claude_agents = plan_link_farm(
         Some(&prepared.claude_layout.join("agents")),
@@ -2391,6 +2548,7 @@ fn install_claude_bundle_set_with_failure(
         store_root,
         &claude_known,
         prepared.staged.is_some(),
+        kept,
     )?;
     let codex_agents = plan_link_farm(
         Some(&prepared.codex_layout.join("agents")),
@@ -2400,6 +2558,7 @@ fn install_claude_bundle_set_with_failure(
         store_root,
         &codex_known,
         prepared.staged.is_some(),
+        kept,
     )?;
     let codex_skills = plan_link_farm(
         Some(&prepared.claude_layout.join("skills")),
@@ -2409,6 +2568,7 @@ fn install_claude_bundle_set_with_failure(
         store_root,
         &claude_known,
         prepared.staged.is_some(),
+        kept,
     )?;
     let codex_native_skills = plan_link_farm(
         Some(&prepared.claude_layout.join("skills")),
@@ -2418,6 +2578,7 @@ fn install_claude_bundle_set_with_failure(
         store_root,
         &claude_known,
         prepared.staged.is_some(),
+        kept,
     )?;
     let root_files = plan_claude_root_files(
         &prepared.claude_layout,
@@ -2510,24 +2671,44 @@ fn install_claude_bundle_set_with_failure(
     // Cleanup is deliberately after the transactional commit and is always
     // best-effort. It cannot turn a successful activation into a reported
     // failure, nor can it remove bytes needed to roll an activation back.
-    report.cleaned_backups += clean_backups(claude_dest, &frozen);
+    // Kept or not yet settled, a person's folder is untouched inside too.
+    let mut theirs = kept.clone();
+    for plan in [
+        &claude_skills,
+        &claude_agents,
+        &codex_agents,
+        &codex_skills,
+        &codex_native_skills,
+    ] {
+        theirs.extend(plan.conflicts.iter().map(|(path, _)| path.clone()));
+    }
+    let ours = |dest: &Path, entries: &[ManifestEntry]| -> Vec<ManifestEntry> {
+        let is_theirs = |entry: &&ManifestEntry| {
+            let path = manifest::resolve_under(dest, &entry.path);
+            path.is_some_and(|path| path.ancestors().any(|folder| theirs.contains(folder)))
+        };
+        entries.iter().filter(|e| !is_theirs(e)).cloned().collect()
+    };
+    let claude_frozen = ours(claude_dest, &frozen);
+    report.cleaned_backups += clean_backups(claude_dest, &claude_frozen);
     if let Some(previous) = &previous_claude {
-        report.cleaned_backups += clean_backups(claude_dest, &previous.files);
+        let previous = ours(claude_dest, &previous.files);
+        report.cleaned_backups += clean_backups(claude_dest, &previous);
         report.removed.extend(remove_legacy_copies(
             claude_dest,
-            &previous.files,
+            &previous,
             Some(&claude_manifest),
         ));
     }
     report.removed.extend(remove_legacy_copies(
         claude_dest,
-        &frozen,
+        &claude_frozen,
         Some(&claude_manifest),
     ));
     if let Some(previous) = &previous_codex {
         report.removed.extend(remove_legacy_copies(
             codex_dest,
-            &previous.files,
+            &ours(codex_dest, &previous.files),
             Some(&codex_manifest),
         ));
     }
@@ -2578,7 +2759,15 @@ fn stored_bundle_set(version: &str) -> Result<Option<StoredBundleSet>> {
     }))
 }
 
-fn link_farm_matches(source: &Path, dest: &Path, store_root: &Path) -> bool {
+fn link_farm_matches(
+    source: &Path,
+    dest: &Path,
+    store_root: &Path,
+    kept: &BTreeSet<PathBuf>,
+) -> bool {
+    if kept.contains(dest) {
+        return true;
+    }
     let Ok(metadata) = fs::symlink_metadata(dest) else {
         return false;
     };
@@ -2605,7 +2794,7 @@ fn link_farm_matches(source: &Path, dest: &Path, store_root: &Path) -> bool {
 
     for (name, target) in &desired {
         let link = dest.join(name);
-        if !link_targets_exactly(&link, target) {
+        if !kept.contains(&link) && !link_targets_exactly(&link, target) {
             return false;
         }
     }
@@ -2630,55 +2819,213 @@ fn link_farm_matches(source: &Path, dest: &Path, store_root: &Path) -> bool {
     true
 }
 
-/// Per-platform health across all native link farms. This is version-aware
-/// so a config that says "current" cannot accept farms still targeting an
-/// older store generation.
-fn bundle_set_health(version: &str) -> (bool, bool, bool) {
-    let Ok(Some(stored)) = stored_bundle_set(version) else {
-        return (false, false, false);
-    };
-    let (Ok(claude_dest), Ok(codex_dest), Ok(codex_skills_dest)) = (
-        AgentTool::Claude.dest_dir(),
-        codex_dest_dir(),
-        codex_skills_dir(),
-    ) else {
-        return (false, false, false);
-    };
-    let Ok(store_root) = agent_store_root() else {
-        return (false, false, false);
-    };
+/// The five link folders, in the order they are applied.
+const FARM_COUNT: usize = 5;
 
-    let claude_healthy = link_farm_matches(
-        &stored.claude.join("skills"),
-        &claude_dest.join("skills"),
-        &store_root,
-    ) && link_farm_matches(
-        &stored.claude.join("agents"),
-        &claude_dest.join("agents"),
-        &store_root,
-    );
-    let codex_healthy = link_farm_matches(
-        &stored.codex.join("agents"),
-        &codex_dest.join("agents"),
-        &store_root,
-    );
+/// Who owns each folder, and every provider that reads it.
+const FARM_READERS: [(&str, &[&str]); FARM_COUNT] = [
+    ("claude", &["claude", "opencode"]),
+    ("claude", &["claude"]),
+    ("codex", &["codex"]),
+    ("codex", &["codex", "opencode", "antigravity"]),
+    ("codex", &["codex"]),
+];
 
-    let codex_skills_healthy = link_farm_matches(
-        &stored.claude.join("skills"),
-        &codex_skills_dest,
-        &store_root,
-    ) && link_farm_matches(
-        &stored.claude.join("skills"),
-        &codex_dest.join("skills"),
-        &store_root,
-    );
-    (claude_healthy, codex_healthy, codex_skills_healthy)
+const PROVIDERS: [(&str, &str); 4] = [
+    ("claude", "Claude Code"),
+    ("codex", "Codex"),
+    ("opencode", "OpenCode"),
+    ("antigravity", "Antigravity"),
+];
+
+fn farm_roots() -> Result<[PathBuf; FARM_COUNT]> {
+    let claude = AgentTool::Claude.dest_dir()?;
+    let codex = codex_dest_dir()?;
+    Ok([
+        claude.join("skills"),
+        claude.join("agents"),
+        codex.join("agents"),
+        codex_skills_dir()?,
+        codex.join("skills"),
+    ])
+}
+
+struct Farm {
+    source: PathBuf,
+    dest: PathBuf,
+    prefix: &'static str,
+    codex_manifest: bool,
+}
+
+/// The downloaded generation and what each link folder should take from it.
+struct LocalBundle {
+    store_root: PathBuf,
+    farms: [Farm; FARM_COUNT],
+    claude_known: BTreeMap<String, BTreeSet<String>>,
+    codex_known: BTreeMap<String, BTreeSet<String>>,
+}
+
+impl LocalBundle {
+    /// Reads only. `None` until `version` is downloaded.
+    fn load(version: &str) -> Result<Option<Self>> {
+        let Some(stored) = stored_bundle_set(version)? else {
+            return Ok(None);
+        };
+        let claude_dest = AgentTool::Claude.dest_dir()?;
+        let codex_dest = codex_dest_dir()?;
+        let previous_claude = read_installed_manifest(&claude_dest);
+        let previous_codex = read_installed_manifest(&codex_dest);
+        let frozen = AgentTool::Claude.frozen_manifest();
+        let mut claude_sources: Vec<&[ManifestEntry]> =
+            vec![stored.claude_manifest.files.as_slice(), frozen.as_slice()];
+        if let Some(previous) = &previous_claude {
+            claude_sources.push(previous.files.as_slice());
+        }
+        let claude_known = known_bundle_digests(claude_sources);
+        let mut codex_sources: Vec<&[ManifestEntry]> = vec![stored.codex_manifest.files.as_slice()];
+        if let Some(previous) = &previous_codex {
+            codex_sources.push(previous.files.as_slice());
+        }
+        let codex_known = known_bundle_digests(codex_sources);
+        let [c_skills, c_agents, x_agents, shared_skills, x_skills] = farm_roots()?;
+        let farm = |source: PathBuf, dest, prefix, codex_manifest| Farm {
+            source,
+            dest,
+            prefix,
+            codex_manifest,
+        };
+        let skills = stored.claude.join("skills");
+        Ok(Some(Self {
+            store_root: agent_store_root()?,
+            farms: [
+                farm(skills.clone(), c_skills, "skills", false),
+                farm(stored.claude.join("agents"), c_agents, "agents", false),
+                farm(stored.codex.join("agents"), x_agents, "agents", true),
+                farm(skills.clone(), shared_skills, "skills", false),
+                farm(skills, x_skills, "skills", false),
+            ],
+            claude_known,
+            codex_known,
+        }))
+    }
+
+    fn plan(&self, farm: &Farm, kept: &BTreeSet<PathBuf>) -> Result<FarmPlan> {
+        let known = if farm.codex_manifest {
+            &self.codex_known
+        } else {
+            &self.claude_known
+        };
+        plan_link_farm(
+            Some(&farm.source),
+            Some(&farm.source),
+            &farm.dest,
+            farm.prefix,
+            &self.store_root,
+            known,
+            false,
+            kept,
+        )
+    }
+
+    fn plans(&self, kept: &BTreeSet<PathBuf>) -> Result<Vec<FarmPlan>> {
+        self.farms
+            .iter()
+            .map(|farm| self.plan(farm, kept))
+            .collect()
+    }
+}
+
+fn apply_plans(plans: &[FarmPlan], transaction: &mut ActivationTransaction) -> Result<SyncReport> {
+    for plan in plans.iter().filter(|plan| plan.active) {
+        transaction.ensure_dir(&plan.dest)?;
+    }
+    for plan in plans {
+        preflight_farm(plan)?;
+    }
+    let mut report = SyncReport::default();
+    for plan in plans {
+        merge_sync_report(&mut report, apply_farm(plan, transaction)?);
+    }
+    Ok(report)
+}
+
+/// The listed paths still holding something of the person's.
+fn effective_kept(listed: &[String]) -> BTreeSet<PathBuf> {
+    let (Ok(store_root), Ok(roots)) = (agent_store_root(), farm_roots()) else {
+        return listed.iter().map(PathBuf::from).collect();
+    };
+    listed
+        .iter()
+        .map(PathBuf::from)
+        .filter(|path| match fs::symlink_metadata(path) {
+            // A link folder they replaced with a real one is ours to fill again.
+            Ok(metadata) if roots.contains(path) && !metadata_is_link(&metadata) => {
+                !metadata.is_dir()
+            }
+            Ok(_) => !link_targets_store(path, &store_root),
+            Err(error) => error.kind() != std::io::ErrorKind::NotFound,
+        })
+        .collect()
+}
+
+/// Drops freed paths from the config's kept list and returns the rest.
+pub(crate) fn prune_kept(config: &mut crate::config::HyprlayerConfig) -> BTreeSet<PathBuf> {
+    let kept = effective_kept(&config.agents_kept);
+    config
+        .agents_kept
+        .retain(|path| kept.contains(Path::new(path)));
+    kept
+}
+
+/// Health of each link folder. This is version-aware so a config that says
+/// "current" cannot accept farms still targeting an older store generation.
+fn bundle_set_health(version: &str, kept: &BTreeSet<PathBuf>) -> [bool; FARM_COUNT] {
+    let Ok(Some(bundle)) = LocalBundle::load(version) else {
+        return [false; FARM_COUNT];
+    };
+    bundle
+        .farms
+        .each_ref()
+        .map(|farm| link_farm_matches(&farm.source, &farm.dest, &bundle.store_root, kept))
 }
 
 /// Whether every managed link points at the exact requested generation.
-pub(crate) fn bundle_set_is_installed(version: &str) -> bool {
-    let (claude, codex_agents, codex_skills) = bundle_set_health(version);
-    claude && codex_agents && codex_skills
+pub(crate) fn bundle_set_is_installed(version: &str, kept: &BTreeSet<PathBuf>) -> bool {
+    bundle_set_health(version, kept)
+        .iter()
+        .all(|healthy| *healthy)
+}
+
+#[derive(Debug, serde::Serialize)]
+pub(crate) struct Conflict {
+    pub path: String,
+    provider: &'static str,
+    affects: &'static [&'static str],
+    kind: ConflictKind,
+    pub kept: bool,
+}
+
+/// Every path left alone because it isn't ours, sorted. Empty before download.
+fn bundle_conflicts(version: &str, kept: &BTreeSet<PathBuf>) -> Vec<Conflict> {
+    let Ok(Some(bundle)) = LocalBundle::load(version) else {
+        return Vec::new();
+    };
+    let mut conflicts = Vec::new();
+    for (farm, (provider, affects)) in bundle.farms.iter().zip(FARM_READERS) {
+        // One unreadable folder must not hide the others' conflicts.
+        let Ok(plan) = bundle.plan(farm, kept) else {
+            continue;
+        };
+        conflicts.extend(plan.conflicts.into_iter().map(|(path, kind)| Conflict {
+            path: path.display().to_string(),
+            provider,
+            affects,
+            kind,
+            kept: kept.contains(&path),
+        }));
+    }
+    conflicts.sort_by(|a, b| a.path.cmp(&b.path));
+    conflicts
 }
 
 /// Looser migration/startup gate: does either managed platform already have
@@ -2691,105 +3038,17 @@ pub(crate) fn bundle_set_has_existing_install() -> bool {
 
 /// Repoint a complete local generation without network access. Returns
 /// `None` when that exact generation is absent or incomplete.
-pub(crate) fn repair_bundle_set_links(version: &str) -> Result<Option<usize>> {
+pub(crate) fn repair_bundle_set_links(
+    version: &str,
+    kept: &BTreeSet<PathBuf>,
+) -> Result<Option<usize>> {
     let _lock = acquire_bundle_lock()?;
-    let Some(stored) = stored_bundle_set(version)? else {
+    let Some(bundle) = LocalBundle::load(version)? else {
         return Ok(None);
     };
-    let claude_dest = AgentTool::Claude.dest_dir()?;
-    let codex_dest = codex_dest_dir()?;
-    let store_root = agent_store_root()?;
-    let codex_skills_dest = codex_skills_dir()?;
-    let previous_claude = read_installed_manifest(&claude_dest);
-    let previous_codex = read_installed_manifest(&codex_dest);
-    let frozen = AgentTool::Claude.frozen_manifest();
-    let mut claude_sources: Vec<&[ManifestEntry]> =
-        vec![stored.claude_manifest.files.as_slice(), frozen.as_slice()];
-    if let Some(previous) = &previous_claude {
-        claude_sources.push(previous.files.as_slice());
-    }
-    let claude_known = known_bundle_digests(claude_sources);
-    let mut codex_sources: Vec<&[ManifestEntry]> = vec![stored.codex_manifest.files.as_slice()];
-    if let Some(previous) = &previous_codex {
-        codex_sources.push(previous.files.as_slice());
-    }
-    let codex_known = known_bundle_digests(codex_sources);
-    let claude_skills = plan_link_farm(
-        Some(&stored.claude.join("skills")),
-        Some(&stored.claude.join("skills")),
-        &claude_dest.join("skills"),
-        "skills",
-        &store_root,
-        &claude_known,
-        false,
-    )?;
-    let claude_agents = plan_link_farm(
-        Some(&stored.claude.join("agents")),
-        Some(&stored.claude.join("agents")),
-        &claude_dest.join("agents"),
-        "agents",
-        &store_root,
-        &claude_known,
-        false,
-    )?;
-    let codex_agents = plan_link_farm(
-        Some(&stored.codex.join("agents")),
-        Some(&stored.codex.join("agents")),
-        &codex_dest.join("agents"),
-        "agents",
-        &store_root,
-        &codex_known,
-        false,
-    )?;
-    let codex_skills = plan_link_farm(
-        Some(&stored.claude.join("skills")),
-        Some(&stored.claude.join("skills")),
-        &codex_skills_dest,
-        "skills",
-        &store_root,
-        &claude_known,
-        false,
-    )?;
-    let codex_native_skills = plan_link_farm(
-        Some(&stored.claude.join("skills")),
-        Some(&stored.claude.join("skills")),
-        &codex_dest.join("skills"),
-        "skills",
-        &store_root,
-        &claude_known,
-        false,
-    )?;
-
+    let plans = bundle.plans(kept)?;
     let mut transaction = ActivationTransaction::default();
-    let activation = (|| -> Result<SyncReport> {
-        for plan in [
-            &claude_skills,
-            &claude_agents,
-            &codex_agents,
-            &codex_skills,
-            &codex_native_skills,
-        ] {
-            if plan.active {
-                transaction.ensure_dir(&plan.dest)?;
-            }
-        }
-        preflight_farm(&claude_skills)?;
-        preflight_farm(&claude_agents)?;
-        preflight_farm(&codex_agents)?;
-        preflight_farm(&codex_skills)?;
-        preflight_farm(&codex_native_skills)?;
-
-        let mut report = apply_farm(&claude_skills, &mut transaction)?;
-        merge_sync_report(&mut report, apply_farm(&claude_agents, &mut transaction)?);
-        merge_sync_report(&mut report, apply_farm(&codex_agents, &mut transaction)?);
-        merge_sync_report(&mut report, apply_farm(&codex_skills, &mut transaction)?);
-        merge_sync_report(
-            &mut report,
-            apply_farm(&codex_native_skills, &mut transaction)?,
-        );
-        Ok(report)
-    })();
-    let report = match activation {
+    let report = match apply_plans(&plans, &mut transaction) {
         Ok(success) => success,
         Err(error) => {
             if let Err(rollback) = transaction.rollback() {
@@ -2801,7 +3060,7 @@ pub(crate) fn repair_bundle_set_links(version: &str) -> Result<Option<usize>> {
         }
     };
     transaction.commit();
-    let retired_removed = if bundle_set_is_installed(version) {
+    let retired_removed = if bundle_set_is_installed(version, kept) {
         cleanup_retired_harnesses().len()
     } else {
         0
@@ -2809,11 +3068,158 @@ pub(crate) fn repair_bundle_set_links(version: &str) -> Result<Option<usize>> {
     Ok(Some(report.changed + retired_removed))
 }
 
+#[derive(Debug, serde::Serialize)]
+pub(crate) struct Replaced {
+    pub path: String,
+    pub backup: Option<String>,
+}
+
+#[derive(Debug, serde::Serialize)]
+pub(crate) struct Resolution {
+    pub replaced: Vec<Replaced>,
+    pub kept: Vec<String>,
+    pub installed: bool,
+    pub conflicts: Vec<Conflict>,
+}
+
+/// `<config>/agent-backups/<time>`, never shared with another call.
+fn new_backup_dir(transaction: &mut ActivationTransaction) -> Result<PathBuf> {
+    let parent = agent_store_root()?.with_file_name("agent-backups");
+    transaction.ensure_dir(&parent)?;
+    let time = chrono::Local::now().format("%Y%m%d-%H%M%S").to_string();
+    for attempt in 1.. {
+        let dir = parent.join(match attempt {
+            1 => time.clone(),
+            _ => format!("{time}-{attempt}"),
+        });
+        match fs::create_dir(&dir) {
+            Ok(()) => {
+                transaction.log.push(Undo::Dir(dir.clone()));
+                return Ok(dir);
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(error) => {
+                return Err(error).with_context(|| format!("Failed to create {}", dir.display()));
+            }
+        }
+    }
+    unreachable!("every backup folder name is taken")
+}
+
+/// All or nothing: the config save is inside the transaction.
+pub(crate) fn resolve_conflicts(
+    config_path: &Path,
+    replace: &[PathBuf],
+    keep: &[PathBuf],
+    backup: bool,
+) -> Result<(Resolution, crate::config::HyprlayerConfig)> {
+    let _lock = acquire_bundle_lock()?;
+    let mut config = if config_path.exists() {
+        crate::config::HyprlayerConfig::read(config_path)?.0
+    } else {
+        crate::config::HyprlayerConfig::default()
+    };
+    let version = config.desired_assets_version().to_string();
+    let mut kept = effective_kept(&config.agents_kept);
+    let current = bundle_conflicts(&version, &kept);
+    // Compared as written: resolving a link would name its target instead.
+    let listed = |wanted: &PathBuf| -> Result<PathBuf> {
+        current
+            .iter()
+            .map(|conflict| PathBuf::from(&conflict.path))
+            .find(|path| path == wanted)
+            .ok_or_else(|| {
+                anyhow::anyhow!(
+                    "{} is not a conflict. Run 'hyprlayer ai status --json' to list them.",
+                    wanted.display()
+                )
+            })
+    };
+    let replace: BTreeSet<PathBuf> = replace.iter().map(listed).collect::<Result<_>>()?;
+    let keep: BTreeSet<PathBuf> = keep.iter().map(listed).collect::<Result<_>>()?;
+    if let Some(path) = replace.intersection(&keep).next() {
+        anyhow::bail!("{} is both replaced and kept", path.display());
+    }
+    kept.extend(keep.iter().cloned());
+    kept.retain(|path| !replace.contains(path));
+
+    let bundle = LocalBundle::load(&version)?
+        .ok_or_else(|| anyhow::anyhow!("The agent files are not downloaded"))?;
+    let home = crate::paths::home_dir()
+        .ok_or_else(|| anyhow::anyhow!("Could not determine home directory"))?;
+    let mut transaction = ActivationTransaction::default();
+    let applied = (|| -> Result<Vec<Replaced>> {
+        for path in &replace {
+            transaction.remove_path(path)?;
+        }
+        apply_plans(&bundle.plans(&kept)?, &mut transaction)?;
+        let backup_dir = match backup && !replace.is_empty() {
+            true => Some(new_backup_dir(&mut transaction)?),
+            false => None,
+        };
+        let mut replaced = Vec::new();
+        for path in &replace {
+            let to = match &backup_dir {
+                Some(dir) => {
+                    let relative = path.strip_prefix(&home).with_context(|| {
+                        format!("{} is outside the home folder", path.display())
+                    })?;
+                    let to = dir.join(relative);
+                    transaction.back_up(path, &to)?;
+                    Some(to.display().to_string())
+                }
+                None => None,
+            };
+            replaced.push(Replaced {
+                path: path.display().to_string(),
+                backup: to,
+            });
+        }
+        config.agents_kept = kept.iter().map(|path| path.display().to_string()).collect();
+        if bundle_set_is_installed(&version, &kept) {
+            config.record_assets_version(&version);
+        }
+        config.save(config_path)?;
+        Ok(replaced)
+    })();
+    let replaced = match applied {
+        Ok(replaced) => replaced,
+        Err(error) => {
+            if let Err(rollback) = transaction.rollback() {
+                return Err(error.context(format!(
+                    "Resolving failed and rollback was incomplete: {rollback:#}"
+                )));
+            }
+            return Err(error);
+        }
+    };
+    transaction.commit();
+    let resolution = Resolution {
+        replaced,
+        kept: keep.iter().map(|path| path.display().to_string()).collect(),
+        installed: bundle_set_is_installed(&version, &kept),
+        conflicts: bundle_conflicts(&version, &kept),
+    };
+    Ok((resolution, config))
+}
+
 pub(crate) fn bundle_set_status_json(config: &crate::config::HyprlayerConfig) -> serde_json::Value {
     let desired = config.desired_assets_version();
-    let (claude_healthy, codex_agents_healthy, codex_skills_healthy) = bundle_set_health(desired);
-    let codex_healthy = codex_agents_healthy && codex_skills_healthy;
+    let kept = effective_kept(&config.agents_kept);
+    let health = bundle_set_health(desired, &kept);
+    let claude_healthy = health[0] && health[1];
+    let codex_healthy = health[2] && health[3] && health[4];
     let installed = claude_healthy && codex_healthy;
+    let providers: Vec<_> = PROVIDERS
+        .iter()
+        .map(|(id, name)| {
+            let linked = FARM_READERS
+                .iter()
+                .zip(health)
+                .all(|((_, affects), healthy)| healthy || !affects.contains(id));
+            serde_json::json!({ "id": id, "name": name, "linked": linked })
+        })
+        .collect();
     let claude_location = AgentTool::Claude
         .dest_dir()
         .ok()
@@ -2845,11 +3251,31 @@ pub(crate) fn bundle_set_status_json(config: &crate::config::HyprlayerConfig) ->
                 "location": codex_location,
             },
         ],
+        "providers": providers,
+        "conflicts": bundle_conflicts(desired, &kept),
         "assetsVersion": config.agents_installed_version,
         "pinnedVersion": config.agents_pinned_version,
         "desiredVersion": desired,
         "binaryVersion": env!("CARGO_PKG_VERSION"),
     })
+}
+
+/// Whether error 448, ssh on Windows refusing a junction, is all that is wrong.
+fn only_unreadable_over_ssh(version: &str, kept: &BTreeSet<PathBuf>) -> bool {
+    const ERROR_UNTRUSTED_MOUNT_POINT: i32 = 448;
+    let Ok(Some(bundle)) = LocalBundle::load(version) else {
+        return false;
+    };
+    cfg!(windows)
+        && bundle
+            .farms
+            .iter()
+            .zip(bundle_set_health(version, kept))
+            .filter(|(_, healthy)| !healthy)
+            .all(|(farm, _)| {
+                fs::metadata(&farm.dest)
+                    .is_err_and(|e| e.raw_os_error() == Some(ERROR_UNTRUSTED_MOUNT_POINT))
+            })
 }
 
 /// One compact version label for the human status output.
@@ -2890,8 +3316,11 @@ pub(crate) fn print_bundle_set_status(config: &crate::config::HyprlayerConfig) {
     use colored::Colorize;
 
     let desired = config.desired_assets_version();
-    let status = if bundle_set_is_installed(desired) {
+    let kept = effective_kept(&config.agents_kept);
+    let status = if bundle_set_is_installed(desired, &kept) {
         "installed".green()
+    } else if only_unreadable_over_ssh(desired, &kept) {
+        "This folder can't be read over ssh on Windows".yellow()
     } else {
         "needs repair".red()
     };
@@ -2899,6 +3328,17 @@ pub(crate) fn print_bundle_set_status(config: &crate::config::HyprlayerConfig) {
     println!("  Version: {}", bundle_version_summary(config).cyan());
     println!("  Claude Code: {}", AgentTool::Claude.dest_display().cyan());
     println!("  Codex: {}", format!("~{SEP}.codex{SEP}").cyan());
+    let mut open = bundle_conflicts(desired, &kept);
+    open.retain(|conflict| !conflict.kept);
+    if !open.is_empty() {
+        println!("  Conflicts with files you already have:");
+        for conflict in &open {
+            println!("    {}", conflict.path);
+        }
+        println!(
+            "  Settle each with 'hyprlayer ai resolve --replace <path>' or 'hyprlayer ai resolve --keep <path>'."
+        );
+    }
 }
 
 /// Parse a staged bundle's own `manifest.json`, or `None` for legacy
@@ -3480,6 +3920,7 @@ mod tests {
             &bridge,
             None,
             "1.6.1",
+            &BTreeSet::new(),
             true,
         )
         .unwrap();
@@ -3514,6 +3955,7 @@ mod tests {
             &bridge,
             None,
             "1.6.1",
+            &BTreeSet::new(),
             true,
         )
         .unwrap();
@@ -3542,6 +3984,7 @@ mod tests {
             &bridge,
             Some("1.6.2"),
             "1.6.2",
+            &BTreeSet::new(),
             true,
         )
         .unwrap();
@@ -3597,6 +4040,7 @@ mod tests {
             &bridge,
             None,
             "1.6.1",
+            &BTreeSet::new(),
             true,
         )
         .unwrap();
@@ -3616,7 +4060,8 @@ mod tests {
         assert!(link_farm_matches(
             &store.join("1.6.1/claude/skills"),
             &bridge,
-            &store
+            &store,
+            &BTreeSet::new()
         ));
     }
 
@@ -3650,6 +4095,7 @@ mod tests {
             &bridge,
             None,
             "1.6.1",
+            &BTreeSet::new(),
             true,
         )
         .unwrap();
@@ -3676,6 +4122,7 @@ mod tests {
             &bridge,
             Some("1.6.2"),
             "1.6.2",
+            &BTreeSet::new(),
             true,
             Some(ActivationBoundary::Manifest),
         )
@@ -3740,6 +4187,7 @@ mod tests {
             &bridge,
             None,
             "1.6.1",
+            &BTreeSet::new(),
             true,
         )
         .unwrap();
@@ -3763,6 +4211,7 @@ mod tests {
             &bridge,
             None,
             "1.6.1",
+            &BTreeSet::new(),
             true,
             Some(ActivationBoundary::Generation),
         )
@@ -3837,6 +4286,7 @@ mod tests {
             &bridge,
             None,
             "1.6.1",
+            &BTreeSet::new(),
             true,
         )
         .unwrap();
@@ -3922,6 +4372,7 @@ mod tests {
             &bridge,
             None,
             "1.6.1",
+            &BTreeSet::new(),
             true,
         )
         .unwrap();
@@ -4096,6 +4547,7 @@ mod tests {
                 &bridge,
                 Some("1.5.9"),
                 "1.5.9",
+                &BTreeSet::new(),
                 true,
             )
             .is_err()
@@ -4137,6 +4589,7 @@ mod tests {
                 &bridge,
                 Some("1.5.9"),
                 "1.5.9",
+                &BTreeSet::new(),
                 true,
             )
             .is_err()
@@ -4186,6 +4639,7 @@ mod tests {
                 &bridge,
                 None,
                 "1.6.1",
+                &BTreeSet::new(),
                 true,
             )
             .is_err()
