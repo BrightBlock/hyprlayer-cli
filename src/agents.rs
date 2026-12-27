@@ -1,4 +1,5 @@
 pub(crate) mod archive;
+mod edits;
 pub(crate) mod manifest;
 
 use anyhow::{Context, Result};
@@ -39,6 +40,7 @@ const INSTALLED_MANIFEST_FILE: &str = ".hyprlayer-manifest.json";
 /// receives per-entry links in its native skill and custom-agent directories.
 const CODEX_HARNESS: &str = "codex";
 const AGENT_STORE_DIR: &str = "agents";
+const ACTIVATION_PREFIX: &str = ".hyprlayer-activation-";
 
 /// A GitHub release response runs a few hundred KB at most. 1 MiB leaves
 /// ample headroom while preventing a hostile or misconfigured source from
@@ -1340,46 +1342,50 @@ fn is_same_plain_file(path: &Path, other: &Path) -> bool {
 }
 
 /// Ours only under the store's name for it, in any version or crash leftover.
-fn is_store_hard_link(path: &Path, store_root: &Path) -> bool {
-    let (Some(name), Ok(entries)) = (path.file_name(), fs::read_dir(store_root)) else {
-        return false;
-    };
-    entries.flatten().any(|entry| {
+fn store_hard_link_target(path: &Path, store_root: &Path) -> Option<PathBuf> {
+    let name = path.file_name()?;
+    fs::read_dir(store_root).ok()?.flatten().find_map(|entry| {
         let mut generation = entry.path();
         if entry
             .file_name()
             .to_string_lossy()
-            .starts_with(".hyprlayer-activation-")
+            .starts_with(ACTIVATION_PREFIX)
         {
             generation.push("previous");
         }
         [AgentTool::Claude.harness_slug(), CODEX_HARNESS]
             .iter()
-            .any(|harness| {
-                ["agents", "skills"].iter().any(|kind| {
-                    is_same_plain_file(path, &generation.join(harness).join(kind).join(name))
-                })
-            })
+            .flat_map(|harness| ["agents", "skills"].map(|kind| (harness, kind)))
+            .map(|(harness, kind)| generation.join(harness).join(kind).join(name))
+            .find(|stored| is_same_plain_file(path, stored))
     })
 }
 
-fn link_targets_store(link: &Path, store_root: &Path) -> bool {
+/// The path below `store_root` that a live entry stands for, if it is ours.
+fn store_target(link: &Path, store_root: &Path) -> Option<PathBuf> {
     if fs::symlink_metadata(link).is_ok_and(|metadata| !metadata_is_link(&metadata)) {
-        return is_store_hard_link(link, store_root);
+        return store_hard_link_target(link, store_root);
     }
     if let (Ok(target), Ok(store)) = (fs::canonicalize(link), fs::canonicalize(store_root)) {
-        return target.starts_with(store);
+        return target
+            .strip_prefix(store)
+            .ok()
+            .map(|inside| store_root.join(inside));
     }
     // Hyprlayer creates absolute, parent-free targets. This also recognizes
     // its dangling links after a store generation was removed, without
     // treating `store/../personal` as owned.
-    absolute_link_target(link).is_ok_and(|target| {
+    absolute_link_target(link).ok().filter(|target| {
         target.is_absolute()
             && !target
                 .components()
                 .any(|component| matches!(component, std::path::Component::ParentDir))
             && target.starts_with(store_root)
     })
+}
+
+fn link_targets_store(link: &Path, store_root: &Path) -> bool {
+    store_target(link, store_root).is_some()
 }
 
 fn link_targets_exactly(link: &Path, target: &Path) -> bool {
@@ -1558,7 +1564,7 @@ impl ActivationTransaction {
             .parent()
             .ok_or_else(|| anyhow::anyhow!("Activation path has no parent: {}", live.display()))?;
         let backup_root = tempfile::Builder::new()
-            .prefix(".hyprlayer-activation-")
+            .prefix(ACTIVATION_PREFIX)
             .tempdir_in(parent)
             .with_context(|| format!("Failed to stage rollback beside {}", live.display()))?
             .keep();
@@ -2597,14 +2603,26 @@ fn install_claude_bundle_set_with_failure(
         .is_ok_and(|metadata| metadata.is_file() && !metadata_is_link(&metadata));
 
     let mut transaction = ActivationTransaction::default();
+    let mut saved = None;
     let activation = (|| -> Result<SyncReport> {
-        for plan in [
+        let plans = [
             &claude_skills,
             &claude_agents,
             &codex_agents,
             &codex_skills,
             &codex_native_skills,
-        ] {
+        ];
+        saved = edits::save_dropped_edits(
+            store_root,
+            prepared
+                .staged
+                .is_some()
+                .then_some(prepared.generation.as_path()),
+            plans,
+            [&claude_known, &codex_known],
+            &mut transaction,
+        )?;
+        for plan in plans {
             if plan.active {
                 transaction.ensure_dir(&plan.dest)?;
             }
@@ -2667,6 +2685,7 @@ fn install_claude_bundle_set_with_failure(
         }
     };
     transaction.commit();
+    print_saved_edits(saved);
 
     // Cleanup is deliberately after the transactional commit and is always
     // best-effort. It cannot turn a successful activation into a reported
@@ -2718,6 +2737,13 @@ fn install_claude_bundle_set_with_failure(
     report.removed.sort();
     report.removed.dedup();
     Ok(report)
+}
+
+/// Stderr even when quiet: startup runs before commands that print JSON.
+fn print_saved_edits(line: Option<String>) {
+    if let Some(line) = line {
+        eprintln!("{line}");
+    }
 }
 
 struct StoredBundleSet {
@@ -2933,6 +2959,20 @@ impl LocalBundle {
             .map(|farm| self.plan(farm, kept))
             .collect()
     }
+
+    fn save_dropped_edits(
+        &self,
+        plans: &[FarmPlan],
+        transaction: &mut ActivationTransaction,
+    ) -> Result<Option<String>> {
+        edits::save_dropped_edits(
+            &self.store_root,
+            None,
+            plans,
+            [&self.claude_known, &self.codex_known],
+            transaction,
+        )
+    }
 }
 
 fn apply_plans(plans: &[FarmPlan], transaction: &mut ActivationTransaction) -> Result<SyncReport> {
@@ -3048,7 +3088,10 @@ pub(crate) fn repair_bundle_set_links(
     };
     let plans = bundle.plans(kept)?;
     let mut transaction = ActivationTransaction::default();
-    let report = match apply_plans(&plans, &mut transaction) {
+    let applied = bundle
+        .save_dropped_edits(&plans, &mut transaction)
+        .and_then(|saved| Ok((saved, apply_plans(&plans, &mut transaction)?)));
+    let (saved, report) = match applied {
         Ok(success) => success,
         Err(error) => {
             if let Err(rollback) = transaction.rollback() {
@@ -3060,6 +3103,7 @@ pub(crate) fn repair_bundle_set_links(
         }
     };
     transaction.commit();
+    print_saved_edits(saved);
     let retired_removed = if bundle_set_is_installed(version, kept) {
         cleanup_retired_harnesses().len()
     } else {
@@ -3080,30 +3124,6 @@ pub(crate) struct Resolution {
     pub kept: Vec<String>,
     pub installed: bool,
     pub conflicts: Vec<Conflict>,
-}
-
-/// `<config>/agent-backups/<time>`, never shared with another call.
-fn new_backup_dir(transaction: &mut ActivationTransaction) -> Result<PathBuf> {
-    let parent = agent_store_root()?.with_file_name("agent-backups");
-    transaction.ensure_dir(&parent)?;
-    let time = chrono::Local::now().format("%Y%m%d-%H%M%S").to_string();
-    for attempt in 1.. {
-        let dir = parent.join(match attempt {
-            1 => time.clone(),
-            _ => format!("{time}-{attempt}"),
-        });
-        match fs::create_dir(&dir) {
-            Ok(()) => {
-                transaction.log.push(Undo::Dir(dir.clone()));
-                return Ok(dir);
-            }
-            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
-            Err(error) => {
-                return Err(error).with_context(|| format!("Failed to create {}", dir.display()));
-            }
-        }
-    }
-    unreachable!("every backup folder name is taken")
 }
 
 /// All or nothing: the config save is inside the transaction.
@@ -3148,13 +3168,15 @@ pub(crate) fn resolve_conflicts(
     let home = crate::paths::home_dir()
         .ok_or_else(|| anyhow::anyhow!("Could not determine home directory"))?;
     let mut transaction = ActivationTransaction::default();
+    let mut saved = None;
     let applied = (|| -> Result<Vec<Replaced>> {
+        saved = bundle.save_dropped_edits(&bundle.plans(&kept)?, &mut transaction)?;
         for path in &replace {
             transaction.remove_path(path)?;
         }
         apply_plans(&bundle.plans(&kept)?, &mut transaction)?;
         let backup_dir = match backup && !replace.is_empty() {
-            true => Some(new_backup_dir(&mut transaction)?),
+            true => Some(edits::new_backup_dir(&bundle.store_root, &mut transaction)?),
             false => None,
         };
         let mut replaced = Vec::new();
@@ -3194,6 +3216,7 @@ pub(crate) fn resolve_conflicts(
         }
     };
     transaction.commit();
+    print_saved_edits(saved);
     let resolution = Resolution {
         replaced,
         kept: keep.iter().map(|path| path.display().to_string()).collect(),
@@ -3337,6 +3360,16 @@ pub(crate) fn print_bundle_set_status(config: &crate::config::HyprlayerConfig) {
         }
         println!(
             "  Settle each with 'hyprlayer ai resolve --replace <path>' or 'hyprlayer ai resolve --keep <path>'."
+        );
+    }
+    let edited = edits::edited_in_place();
+    if !edited.is_empty() {
+        println!("  Agent files you edited in place:");
+        for path in &edited {
+            println!("    {}", path.display());
+        }
+        println!(
+            "  The next repair or upgrade saves them in agent-backups and puts Hyprlayer's copies back."
         );
     }
 }
