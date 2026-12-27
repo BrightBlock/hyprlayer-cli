@@ -138,7 +138,9 @@ pub fn isolate<'a>(cmd: &'a mut Command, home: &Path) -> &'a mut Command {
     ] {
         cmd.env(var, home);
     }
-    cmd
+    cmd.env("GIT_CONFIG_GLOBAL", home.join(".gitconfig"))
+        .env("CLAUDE_CONFIG_DIR", home.join(".claude"))
+        .env("CODEX_HOME", home.join(".codex"))
 }
 
 fn run_inner(xdg: &Path, cwd: Option<&Path>, args: &[&str]) -> std::process::Output {

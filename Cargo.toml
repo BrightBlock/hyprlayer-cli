@@ -59,5 +59,12 @@ enable-ansi-support = "0.2"
 # Symlinks normally require Developer Mode or elevated privileges on Windows.
 # Managed directory entries fall back to junctions, managed files to hard links.
 junction = "2.0.0"
+# Drive and filesystem checks for `thoughts/` links, and hard-link counts for `searchable/`.
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_Storage_FileSystem",
+    "Win32_System_SystemServices",
+    "Win32_System_WindowsProgramming",
+] }
 
 [dev-dependencies]

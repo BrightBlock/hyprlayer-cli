@@ -231,3 +231,53 @@ fn a_first_sync_to_an_empty_remote_pushes_and_sets_the_upstream() {
     assert!(out.status.success(), "{}", stderr(&out));
     assert_eq!(f.head(&f.thoughts), f.head(&f.remote));
 }
+
+/// In a linked worktree Git gives hooks a GIT_DIR, which sent the notes' pull to the code repo.
+#[cfg(unix)]
+#[test]
+fn a_sync_from_a_commit_hook_only_touches_the_notes_repo() {
+    use std::os::unix::fs::PermissionsExt;
+    let f = fixture();
+    std::fs::write(f.code.join("a.txt"), "one\n").unwrap();
+    git(&f.profile, &f.code, &["add", "a.txt"]);
+    git(&f.profile, &f.code, &["commit", "--quiet", "-m", "one"]);
+    let linked = f.profile.join("linked");
+    git(
+        &f.profile,
+        &f.code,
+        &["worktree", "add", "--quiet", linked.to_str().unwrap()],
+    );
+    std::fs::create_dir_all(linked.join("thoughts")).unwrap();
+    let hook = f.code.join(".git").join("hooks").join("post-commit");
+    std::fs::create_dir_all(hook.parent().unwrap()).unwrap();
+    std::fs::write(
+        &hook,
+        format!(
+            "#!/bin/sh\n'{}' thoughts sync --config-file '{}' > '{}' 2>&1\n",
+            hyprlayer_bin(),
+            f.config.display(),
+            f.profile.join("hook-out").display()
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&hook, PermissionsExt::from_mode(0o755)).unwrap();
+
+    for (name, checkout) in [("main", &f.code), ("linked", &linked)] {
+        f.note(&format!("{name}.md"), "note\n");
+        std::fs::write(checkout.join("a.txt"), format!("{name}\n")).unwrap();
+        git(
+            &f.profile,
+            checkout,
+            &["commit", "--quiet", "--all", "-m", name],
+        );
+        assert_eq!(
+            f.head(&f.remote),
+            f.head(&f.thoughts),
+            "{name}: {}",
+            std::fs::read_to_string(f.profile.join("hook-out")).unwrap()
+        );
+        let pushed = git(&f.profile, &f.remote, &["ls-tree", "--name-only", "main"]);
+        assert!(pushed.contains(&format!("{name}.md")), "{pushed}");
+        assert_eq!(git(&f.profile, checkout, &["ls-files"]), "a.txt");
+    }
+}
