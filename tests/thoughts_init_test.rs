@@ -537,3 +537,49 @@ fn symlinked_notes_get_no_guards() {
     assert!(!f.thoughts("searchable").join(".ignore").exists());
     assert!(!f.code.join(".git").join("hyprlayer-notes-check").exists());
 }
+
+#[cfg(unix)]
+#[test]
+fn a_linked_searchable_is_unlinked_and_its_target_is_never_opened() {
+    use std::os::unix::fs::{PermissionsExt, symlink};
+    for guarded in [true, false] {
+        let f = fixture();
+        f.init_ok("code", &[]);
+        write_notes(&f, "code", "sam");
+        if guarded {
+            add_guard(&f);
+        }
+        let searchable = f.thoughts("searchable");
+        let own = f.profile.join("own").join("mine.md");
+        write(&own, "mine\n");
+        std::fs::set_permissions(&own, PermissionsExt::from_mode(0o600)).unwrap();
+        let assert_untouched = |after: &str| {
+            assert!(
+                own.exists(),
+                "{after} deleted through the link, guarded: {guarded}"
+            );
+            assert_eq!(read(&own), "mine\n");
+            let mode = own.metadata().unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600, "{after} changed the file, guarded: {guarded}");
+            assert_eq!(std::fs::read_dir(own.parent().unwrap()).unwrap().count(), 1);
+        };
+
+        for target in [own.parent().unwrap(), &f.profile.join("gone")] {
+            let _ = std::fs::remove_dir_all(&searchable);
+            symlink(target, &searchable).unwrap();
+            let out = run_thoughts(&f, &f.code, &["sync"]);
+            assert_untouched("sync");
+            assert!(out.status.success(), "{}", stderr(&out));
+            assert!(searchable.symlink_metadata().unwrap().is_dir());
+            assert!(searchable.join("shared").join("plan.md").exists());
+        }
+
+        std::fs::remove_dir_all(&searchable).unwrap();
+        symlink(own.parent().unwrap(), &searchable).unwrap();
+        f.init_ok("two", &["--force"]);
+        assert_untouched("init");
+        assert!(run_thoughts(&f, &f.code, &["uninit"]).status.success());
+        assert_untouched("uninit");
+        assert!(!f.code.join("thoughts").exists());
+    }
+}

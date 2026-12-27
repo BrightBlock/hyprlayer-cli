@@ -249,6 +249,10 @@ fn create_search_directory(thoughts_dir: &Path) -> Result<()> {
     let search_dir = thoughts_dir.join("searchable");
     let guarded = notes_guard::is_guard(thoughts_dir);
 
+    // Never opened when it's a link: clearing or `chmod -R` would reach the folder behind it.
+    if fs::symlink_metadata(&search_dir).is_ok_and(|metadata| metadata.is_symlink()) {
+        common::remove_link_if_present(&search_dir)?;
+    }
     if search_dir.exists() {
         #[cfg(unix)]
         {

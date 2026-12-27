@@ -8,6 +8,7 @@ use common::*;
 #[path = "../src/backends/notes_guard.rs"]
 mod notes_guard;
 
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
@@ -30,6 +31,28 @@ fn guard_child() {
         eprintln!("refused: {error:#}");
         std::process::exit(1);
     }
+}
+
+/// The guards refuse Git before 2.54, so tests that need them in place can't run there.
+fn git_is_too_old(test: &str) -> bool {
+    let out = Command::new("git").arg("--version").output().unwrap();
+    let version = String::from_utf8(out.stdout).unwrap();
+    let mut parts = version
+        .trim()
+        .trim_start_matches("git version ")
+        .split('.')
+        .map(|part| part.parse::<u32>().unwrap());
+    let found = (parts.next().unwrap(), parts.next().unwrap());
+    if found >= (2, 54) {
+        return false;
+    }
+    // Written directly, because the test harness hides `eprintln!` from a passing test.
+    let _ = writeln!(
+        std::io::stderr(),
+        "skipped {test}: it needs Git 2.54 or later, found {}",
+        version.trim()
+    );
+    true
 }
 
 struct Repo {
@@ -205,6 +228,9 @@ fn read(path: &Path) -> String {
 
 #[test]
 fn guarded_notes_survive_the_commands_that_delete_unguarded_ones() {
+    if git_is_too_old("guarded_notes_survive_the_commands_that_delete_unguarded_ones") {
+        return;
+    }
     let r = repo();
     r.git("add --all");
     r.git("reset --quiet --hard");
@@ -244,6 +270,9 @@ fn guarded_notes_survive_the_commands_that_delete_unguarded_ones() {
 
 #[test]
 fn the_exclude_line_is_added_once_and_the_rest_of_the_file_is_kept() {
+    if git_is_too_old("the_exclude_line_is_added_once_and_the_rest_of_the_file_is_kept") {
+        return;
+    }
     for (before, after) in [
         (
             "*.log\r\n# mine\r\nbuild",
@@ -267,6 +296,9 @@ fn the_exclude_line_is_added_once_and_the_rest_of_the_file_is_kept() {
 
 #[test]
 fn a_guard_the_app_made_or_a_crash_cut_short_is_finished() {
+    if git_is_too_old("a_guard_the_app_made_or_a_crash_cut_short_is_finished") {
+        return;
+    }
     let ready = |r: &Repo| {
         r.guard_ok();
         r.assert_guarded(&r.code);
@@ -323,6 +355,9 @@ fn a_repo_the_person_keeps_in_thoughts_is_left_alone() {
 
 #[test]
 fn anything_named_thoughts_in_the_index_or_history_is_refused() {
+    if git_is_too_old("anything_named_thoughts_in_the_index_or_history_is_refused") {
+        return;
+    }
     let r = repo();
     r.git("add thoughts/shared/n.md");
     r.assert_refused("already tracks `thoughts`");
@@ -343,6 +378,9 @@ fn anything_named_thoughts_in_the_index_or_history_is_refused() {
 
 #[test]
 fn an_ignore_rule_that_brings_thoughts_back_is_refused() {
+    if git_is_too_old("an_ignore_rule_that_brings_thoughts_back_is_refused") {
+        return;
+    }
     let r = repo();
     write(&r.code.join(".gitignore"), "*\n!*/\n");
     let message = r.refusal();
@@ -394,6 +432,9 @@ fn an_old_git_or_a_linked_thoughts_folder_is_refused() {
 
 #[test]
 fn a_branch_fetched_after_the_guards_is_named() {
+    if git_is_too_old("a_branch_fetched_after_the_guards_is_named") {
+        return;
+    }
     let r = repo();
     r.guard_ok();
     let clean = read(&r.record());
@@ -420,6 +461,9 @@ fn a_branch_fetched_after_the_guards_is_named() {
 
 #[test]
 fn only_a_whole_record_of_a_clean_check_shortens_the_next_one() {
+    if git_is_too_old("only_a_whole_record_of_a_clean_check_shortens_the_next_one") {
+        return;
+    }
     let r = repo();
     r.guard_ok();
     assert_eq!(read(&r.record()).trim(), r.git("rev-parse main"));
@@ -445,6 +489,9 @@ fn only_a_whole_record_of_a_clean_check_shortens_the_next_one() {
 
 #[test]
 fn a_shallow_clone_is_never_recorded_as_clean() {
+    if git_is_too_old("a_shallow_clone_is_never_recorded_as_clean") {
+        return;
+    }
     let r = repo();
     r.branch_with("side", "thoughts/x.md");
     r.git("checkout --quiet side");
@@ -468,6 +515,9 @@ fn a_shallow_clone_is_never_recorded_as_clean() {
 
 #[test]
 fn searchable_stays_open_to_ripgrep_and_a_persons_own_ignore_file_is_kept() {
+    if git_is_too_old("searchable_stays_open_to_ripgrep_and_a_persons_own_ignore_file_is_kept") {
+        return;
+    }
     let r = repo();
     write(&r.inside("searchable").join("n.md"), "copy");
     r.guard_ok();
@@ -483,6 +533,9 @@ fn searchable_stays_open_to_ripgrep_and_a_persons_own_ignore_file_is_kept() {
 /// Git points hooks at the committing repo, which the guard's own Git calls must ignore.
 #[test]
 fn a_commit_hook_guards_the_checkout_it_runs_in() {
+    if git_is_too_old("a_commit_hook_guards_the_checkout_it_runs_in") {
+        return;
+    }
     let r = repo();
     let linked = r.home.join("linked");
     r.git("worktree add --quiet ../linked");
@@ -522,6 +575,9 @@ fn a_commit_hook_guards_the_checkout_it_runs_in() {
 
 #[test]
 fn looking_reports_missing_guards_and_risky_branches_without_writing() {
+    if git_is_too_old("looking_reports_missing_guards_and_risky_branches_without_writing") {
+        return;
+    }
     let r = repo();
     let missing = r.problems();
     assert!(
@@ -548,6 +604,9 @@ fn looking_reports_missing_guards_and_risky_branches_without_writing() {
 
 #[test]
 fn a_partial_clone_is_refused_without_downloading_what_is_missing() {
+    if git_is_too_old("a_partial_clone_is_refused_without_downloading_what_is_missing") {
+        return;
+    }
     let r = repo();
     r.git("config uploadpack.allowFilter true");
     r.git("config uploadpack.allowAnySHA1InWant true");

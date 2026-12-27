@@ -43,7 +43,10 @@ pub fn uninit(args: UninitArgs) -> Result<()> {
             common::remove_links_in(&thoughts_dir)?;
         }
         let searchable_dir = thoughts_dir.join("searchable");
-        if searchable_dir.exists() {
+        // A link goes with `thoughts/` below; `chmod -R` could change the folder behind it.
+        let linked =
+            fs::symlink_metadata(&searchable_dir).is_ok_and(|metadata| metadata.is_symlink());
+        if searchable_dir.exists() && !linked {
             #[cfg(unix)]
             {
                 let _ = std::process::Command::new("chmod")
