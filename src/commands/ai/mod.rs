@@ -1,4 +1,5 @@
 pub mod reinstall;
+pub mod resolve;
 pub mod status;
 pub mod versions;
 

@@ -7,10 +7,19 @@ use crate::cli::AiStatusArgs;
 use crate::config::HyprlayerConfig;
 
 pub fn status(args: AiStatusArgs) -> Result<()> {
-    let AiStatusArgs { json, config } = args;
+    let AiStatusArgs {
+        json,
+        read_only,
+        config,
+    } = args;
     let config_path = config.path()?;
 
-    let hyprlayer_config = config.load_if_exists()?.unwrap_or_default();
+    let hyprlayer_config = if read_only {
+        config.read_if_exists()?
+    } else {
+        config.load_if_exists()?
+    }
+    .unwrap_or_default();
 
     if json {
         let mut value = crate::agents::bundle_set_status_json(&hyprlayer_config);

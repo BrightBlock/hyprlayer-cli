@@ -18,26 +18,21 @@ pub fn reinstall(args: AiReinstallArgs) -> Result<()> {
     apply_pin(&mut hyprlayer_config, version.as_deref(), unpin)?;
 
     let desired_version = hyprlayer_config.desired_assets_version().to_string();
+    let kept = crate::agents::prune_kept(&mut hyprlayer_config);
+    let pinned = hyprlayer_config.agents_pinned_version.as_deref();
     let sha = if force {
-        crate::agents::install_bundle_set(hyprlayer_config.agents_pinned_version.as_deref(), false)?
-            .sha
+        crate::agents::install_bundle_set(pinned, &kept, false)?.sha
     } else {
-        match crate::agents::repair_bundle_set_links(&desired_version)? {
+        match crate::agents::repair_bundle_set_links(&desired_version, &kept)? {
             Some(_) => None,
-            None => {
-                crate::agents::install_bundle_set(
-                    hyprlayer_config.agents_pinned_version.as_deref(),
-                    false,
-                )?
-                .sha
-            }
+            None => crate::agents::install_bundle_set(pinned, &kept, false)?.sha,
         }
     };
-    if !crate::agents::bundle_set_is_installed(&desired_version) {
+    if !crate::agents::bundle_set_is_installed(&desired_version, &kept) {
         anyhow::bail!(
             "Claude + Codex agent setup is incomplete because an existing path was left untouched. \
-             Run 'hyprlayer ai status' for details, resolve the reported collision, then retry \
-             'hyprlayer ai reinstall'."
+             Run 'hyprlayer ai status' to list the conflicts, then settle each with \
+             'hyprlayer ai resolve' and retry 'hyprlayer ai reinstall'."
         );
     }
     record_install(&mut hyprlayer_config, &config_path, sha)?;

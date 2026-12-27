@@ -22,7 +22,9 @@ use cli::{
     AiCommands, CodexCommands, OrchestrateCommands, ProfileCommands, StorageCommands,
     TelemetryCommands, TelemetryHookAction, ThoughtsCommands,
 };
-use commands::ai::{reinstall as ai_reinstall, status as ai_status, versions as ai_versions};
+use commands::ai::{
+    reinstall as ai_reinstall, resolve as ai_resolve, status as ai_status, versions as ai_versions,
+};
 use commands::codex::stream as codex_stream;
 use commands::orchestrate::check as orchestrate_check;
 use commands::orchestrate::compile as orchestrate_compile;
@@ -103,6 +105,7 @@ fn dispatch(cli: cli::Cli) -> Result<()> {
             AiCommands::Status(args) => ai_status::status(args)?,
             AiCommands::Reinstall(args) => ai_reinstall::reinstall(args)?,
             AiCommands::Versions(args) => ai_versions::versions(args)?,
+            AiCommands::Resolve(args) => ai_resolve::resolve(args)?,
         },
         cli::Cli::Storage { command } => match command {
             StorageCommands::Info(args) => storage_info::info(args)?,

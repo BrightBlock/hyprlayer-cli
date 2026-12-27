@@ -46,6 +46,15 @@ impl ConfigArgs {
         HyprlayerConfig::load(&path).map(Some)
     }
 
+    /// Like `load_if_exists`, but an old config is migrated in memory only.
+    pub fn read_if_exists(&self) -> Result<Option<HyprlayerConfig>> {
+        let path = self.path()?;
+        if !path.exists() {
+            return Ok(None);
+        }
+        HyprlayerConfig::read(&path).map(|(config, _)| Some(config))
+    }
+
     /// Load existing config or fall back to a fresh default. For handlers
     /// that mutate state and don't require `thoughts init` to have run.
     pub fn load_or_default(&self) -> Result<HyprlayerConfig> {
@@ -208,6 +217,27 @@ pub struct ProfileDeleteArgs {
 #[derive(Debug, Args)]
 #[command(name = "status", about = "Show Claude and Codex agent bundle status")]
 pub struct AiStatusArgs {
+    #[arg(long, help = "Output as JSON")]
+    pub json: bool,
+    #[arg(long, help = "Change nothing: no setup, update check or download")]
+    pub read_only: bool,
+    #[command(flatten)]
+    pub config: ConfigArgs,
+}
+
+#[derive(Debug, Args)]
+#[command(
+    name = "resolve",
+    about = "Replace or keep your files that share a name with Hyprlayer's"
+)]
+#[command(group(clap::ArgGroup::new("choice").required(true).multiple(true).args(["replace", "keep"])))]
+pub struct AiResolveArgs {
+    #[arg(long, value_name = "PATH", help = "Move your file aside and link ours")]
+    pub replace: Vec<String>,
+    #[arg(long, value_name = "PATH", help = "Keep your file, now and on updates")]
+    pub keep: Vec<String>,
+    #[arg(long, help = "Delete replaced files instead of backing them up")]
+    pub no_backup: bool,
     #[arg(long, help = "Output as JSON")]
     pub json: bool,
     #[command(flatten)]
