@@ -15,6 +15,12 @@ risk, but doesn't remove it:
   though Git may call it stale.
 - It won't make junctions if Git is older than 2.54, or if the repository's index or history holds anything
   named `thoughts`.
+- It won't make junctions in a linked worktree that sits inside another Git checkout, such as
+  `project/.claude/worktrees/x`. Removing that worktree leaves `thoughts/` and its junctions behind without
+  their protection, and the project's own Git can then delete your notes. An ordinary clone inside another
+  repository is fine.
+- If such a worktree already has junctions, they stay. Hyprlayer adds a line for it to the
+  `.git/info/exclude` of each checkout around it, and warns for as long as it's there.
 - `thoughts init` and `thoughts sync` check again, and warn if a branch that holds `thoughts` has appeared.
 
 ## What can still go wrong
@@ -23,6 +29,9 @@ risk, but doesn't remove it:
   overwrites a note with the same name without asking, and switching back deletes that note. Hyprlayer can
   only warn at the next `init` or `sync`, so fetching by hand and checking out straight away is still a risk.
 - **Checking out an old commit that no branch, tag or stash points to.** The check doesn't cover those.
+- **Removing a worktree with junctions from inside another checkout.** `git add -f` on the folder it leaves
+  behind, then `git reset --hard`, can still delete notes. So can moving the worktree or that folder before
+  Hyprlayer looks again. Run `hyprlayer thoughts uninit` in the worktree before you remove it.
 - **Running `git clean -ffdx`.** It removes `thoughts/`, though not your notes. Run `hyprlayer thoughts init`
   to bring back the links and guards, because syncing stops until then.
 - **Running a Git older than 2.54 yourself.** Its `git worktree remove` can delete the notes.

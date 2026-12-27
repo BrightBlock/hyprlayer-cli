@@ -27,7 +27,12 @@ fn guard_child() {
         return;
     }
     let root = std::env::var_os("GUARD_TEST_NOTES").map(PathBuf::from);
-    if let Err(error) = notes_guard::protect(Path::new(&repo), root.as_deref()) {
+    let junctions = if std::env::var_os("GUARD_TEST_EXISTING").is_some() {
+        notes_guard::Junctions::Existing
+    } else {
+        notes_guard::Junctions::New
+    };
+    if let Err(error) = notes_guard::protect(Path::new(&repo), root.as_deref(), junctions) {
         eprintln!("refused: {error:#}");
         std::process::exit(1);
     }
@@ -655,4 +660,298 @@ fn a_partial_clone_is_refused_without_downloading_what_is_missing() {
         }
         r.assert_notes(&clone, filter);
     }
+}
+
+const ENCLOSED: &str = "This worktree is inside another Git checkout. Once it is removed, Git there can delete your notes. Put the worktree outside that folder, or turn on Developer Mode (Settings > System > For developers). Then run `hyprlayer thoughts init` again.";
+
+impl Repo {
+    /// Runs the guard on another checkout; `Some` holds why it was refused.
+    fn guard_at(&self, checkout: &Path, existing: bool) -> Option<String> {
+        let mut command = self.guard();
+        command.env("GUARD_TEST_REPO", checkout);
+        if existing {
+            command.env("GUARD_TEST_EXISTING", "1");
+        }
+        let out = command.output().unwrap();
+        (!out.status.success()).then(|| stderr(&out))
+    }
+
+    fn problems_at(&self, checkout: &Path) -> String {
+        let before = snapshot(&self.home);
+        let out = self
+            .guard()
+            .env("GUARD_TEST_REPO", checkout)
+            .env("GUARD_TEST_LOOK", "1")
+            .output()
+            .unwrap();
+        assert_eq!(snapshot(&self.home), before, "looking changed a file");
+        stderr(&out)
+    }
+
+    /// A worktree of `repo` with notes in it.
+    fn worktree(&self, repo: &Path, path: &Path) -> PathBuf {
+        let out = self
+            .command("git", repo)
+            .args(["worktree", "add", "--quiet", "--detach"])
+            .arg(path)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{}", stderr(&out));
+        self.add_notes(path);
+        path.to_path_buf()
+    }
+
+    /// What `git worktree remove` leaves on Windows: the junctions, but neither `.git`.
+    fn remove_leaving_notes(&self, repo: &Path, worktree: &Path) {
+        let aside = self.home.join("aside");
+        std::fs::rename(worktree.join("thoughts"), &aside).unwrap();
+        let _ = std::fs::remove_dir_all(aside.join(".git"));
+        let out = self
+            .command("git", repo)
+            .args(["worktree", "remove", "--force"])
+            .arg(worktree)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{}", stderr(&out));
+        std::fs::create_dir_all(worktree).unwrap();
+        std::fs::rename(&aside, worktree.join("thoughts")).unwrap();
+    }
+
+    fn add_and_reset(&self, checkout: &Path) {
+        self.git_in(checkout, "add --all");
+        self.git_in(checkout, "reset --quiet --hard");
+    }
+
+    fn has_notes(&self, checkout: &Path) -> bool {
+        checkout
+            .join("thoughts")
+            .join("shared")
+            .join("n.md")
+            .exists()
+    }
+
+    /// A second repository with one commit.
+    fn other_repo(&self, path: &Path) -> PathBuf {
+        std::fs::create_dir_all(path).unwrap();
+        self.git_in(path, "init --quiet");
+        self.git_in(path, "commit --quiet --allow-empty -m other");
+        path.to_path_buf()
+    }
+}
+
+fn lines_for(exclude: &Path, end: &str) -> Vec<String> {
+    let text = std::fs::read_to_string(exclude).unwrap_or_default();
+    text.lines()
+        .filter(|line| line.ends_with(end))
+        .map(str::to_string)
+        .collect()
+}
+
+#[test]
+fn a_worktree_inside_another_checkout_gets_no_new_junction() {
+    if git_is_too_old("a_worktree_inside_another_checkout_gets_no_new_junction") {
+        return;
+    }
+    let r = repo();
+    let outer = r.other_repo(&r.home.join("outer"));
+    let beside = r.worktree(&r.code, &r.home.join("code-b"));
+    for worktree in [
+        r.worktree(&r.code, &r.code.join("inner").join("b")),
+        r.worktree(&r.code, &beside.join("inner")),
+        r.worktree(&r.code, &outer.join("inner")),
+    ] {
+        let before = snapshot(&r.home);
+        let message = r.guard_at(&worktree, false).expect("it wasn't refused");
+        assert!(message.contains(ENCLOSED), "{message}");
+        assert_eq!(snapshot(&r.home), before, "the refusal wrote something");
+    }
+
+    // `code-b` only shares the start of its name with `code`.
+    assert_eq!(r.guard_at(&beside, false), None);
+    let clone = outer.join("clone");
+    r.git_in(&r.home, "clone --quiet code outer/clone");
+    r.add_notes(&clone);
+    assert_eq!(r.guard_at(&clone, false), None);
+}
+
+#[test]
+fn existing_junctions_in_a_nested_worktree_survive_its_removal() {
+    if git_is_too_old("existing_junctions_in_a_nested_worktree_survive_its_removal") {
+        return;
+    }
+    for name in [
+        "inner/b",
+        "in side/[b]!#",
+        "#a/!b *?",
+        ".claude/worktrees/x",
+    ] {
+        // Windows doesn't allow these in a name.
+        if cfg!(windows) && name.contains(['*', '?']) {
+            continue;
+        }
+        for guarded in [false, true] {
+            let r = repo();
+            r.guard_ok();
+            let worktree = r.worktree(&r.code, &r.code.join(name));
+            if guarded {
+                for _ in 0..2 {
+                    let warning = r.guard_at(&worktree, true).expect("no warning");
+                    assert!(warning.contains(ENCLOSED), "{warning}");
+                }
+                assert_eq!(read(&worktree.join("thoughts/.git/index.lock")), LOCK);
+                assert_eq!(lines_for(&r.exclude(), "/thoughts/").len(), 2, "{name}");
+                let looked = r.problems_at(&worktree);
+                assert!(
+                    looked.contains(ENCLOSED) && !looked.contains("missing"),
+                    "{looked}"
+                );
+            }
+            r.remove_leaving_notes(&r.code, &worktree);
+            r.add_and_reset(&r.code);
+            assert_eq!(
+                r.has_notes(&worktree),
+                guarded,
+                "{name}, guarded: {guarded}"
+            );
+        }
+    }
+    let r = repo();
+    let worktree = r.worktree(&r.code, &r.code.join("in side").join("[b]!#"));
+    r.guard_at(&worktree, true);
+    assert!(read(&r.exclude()).contains("\n/in side/\\[b]!#/thoughts/\n"));
+}
+
+#[test]
+fn a_nested_worktree_gets_a_line_for_every_checkout_around_it_and_for_a_new_place() {
+    if git_is_too_old(
+        "a_nested_worktree_gets_a_line_for_every_checkout_around_it_and_for_a_new_place",
+    ) {
+        return;
+    }
+    // The walk ends at `code`, so the repository around that gets nothing.
+    let r = repo();
+    r.git("worktree prune");
+    r.git_in(&r.home, "init --quiet");
+    let middle = r.worktree(&r.code, &r.code.join("a"));
+    let inner = r.worktree(&r.code, &middle.join("b"));
+    r.guard_at(&inner, true).expect("no warning");
+    assert_eq!(
+        lines_for(&r.exclude(), "b/thoughts/"),
+        ["/b/thoughts/", "/a/b/thoughts/"]
+    );
+    assert!(lines_for(&r.home.join(".git/info/exclude"), "/thoughts/").is_empty());
+    r.remove_leaving_notes(&r.code, &inner);
+    let kept = r.home.join("kept");
+    std::fs::rename(&inner, &kept).unwrap();
+    std::fs::remove_dir_all(middle.join("thoughts")).unwrap();
+    r.git("worktree remove --force a");
+    std::fs::create_dir_all(&middle).unwrap();
+    std::fs::rename(&kept, &inner).unwrap();
+    r.add_and_reset(&r.code);
+    assert!(r.has_notes(&inner));
+
+    let r = repo();
+    let first = r.worktree(&r.code, &r.code.join("first"));
+    r.guard_at(&first, true);
+    r.git("worktree move first second");
+    let second = r.code.join("second");
+    assert!(r.problems_at(&second).contains("missing"));
+    r.guard_at(&second, true);
+    r.remove_leaving_notes(&r.code, &second);
+    r.add_and_reset(&r.code);
+    assert!(r.has_notes(&second));
+}
+
+#[test]
+fn a_worktree_inside_a_different_repository_is_excluded_there() {
+    if git_is_too_old("a_worktree_inside_a_different_repository_is_excluded_there") {
+        return;
+    }
+    let r = repo();
+    let outer = r.other_repo(&r.home.join("outer"));
+    let exclude = outer.join(".git").join("info").join("exclude");
+    std::fs::write(&exclude, "mine\r\n").unwrap();
+    let worktree = r.worktree(&r.code, &outer.join("inner"));
+    r.guard_at(&worktree, true).expect("no warning");
+    assert_eq!(read(&exclude), "mine\r\n/inner/thoughts/\r\n");
+    assert_eq!(lines_for(&r.exclude(), "/thoughts/"), ["/thoughts/"]);
+    r.remove_leaving_notes(&r.code, &worktree);
+    r.add_and_reset(&outer);
+    assert!(r.has_notes(&worktree));
+}
+
+#[test]
+fn a_bare_repository_is_walked_past_and_an_unreadable_one_is_refused() {
+    if git_is_too_old("a_bare_repository_is_walked_past_and_an_unreadable_one_is_refused") {
+        return;
+    }
+    let r = repo();
+    let outer = r.other_repo(&r.home.join("outer"));
+    let project = |dir: &Path| {
+        std::fs::create_dir_all(dir).unwrap();
+        r.git_in(
+            &r.home,
+            &format!("clone --quiet --bare code {}", dir.join(".bare").display()),
+        );
+        write(&dir.join(".git"), "gitdir: ./.bare\n");
+        r.worktree(dir, &dir.join("wt"))
+    };
+
+    let dir = r.home.join("project");
+    let worktree = project(&dir);
+    assert_eq!(r.guard_at(&worktree, false), None);
+    for command in ["add --all", "reset --hard", "clean -ffdx", "stash -u"] {
+        assert!(!r.try_git(&dir, command).status.success(), "{command} ran");
+    }
+    r.git_in(&dir, "config core.bare false");
+    assert!(r.guard_at(&worktree, false).unwrap().contains(ENCLOSED));
+
+    let worktree = project(&outer.join("project"));
+    assert!(r.guard_at(&worktree, false).unwrap().contains(ENCLOSED));
+    r.git_in(&r.home, "clone --quiet --bare code outer/project.git");
+    let bare = outer.join("project.git");
+    let worktree = r.worktree(&bare, &bare.join("wt"));
+    assert!(r.guard_at(&worktree, false).unwrap().contains(ENCLOSED));
+
+    // A separate git dir hides the main folder from `git worktree list`.
+    r.git_in(&r.home, "clone --quiet --separate-git-dir=store code apart");
+    let apart = r.home.join("apart");
+    let worktree = r.worktree(&apart, &apart.join("wt"));
+    assert!(r.guard_at(&worktree, false).unwrap().contains(ENCLOSED));
+
+    let broken = r.home.join("broken");
+    let worktree = r.worktree(&r.code, &broken.join("wt"));
+    write(&broken.join(".git"), "gitdir: ./gone\n");
+    let before = snapshot(&r.home);
+    let message = r.guard_at(&worktree, false).expect("it wasn't refused");
+    assert!(message.contains("Couldn't tell"), "{message}");
+    assert_eq!(snapshot(&r.home), before);
+    let warning = r.guard_at(&worktree, true).expect("no warning");
+    assert!(warning.contains("Couldn't tell"), "{warning}");
+    assert_eq!(read(&worktree.join("thoughts/.git/index.lock")), LOCK);
+
+    // An empty `.git` folder is no repository, and Git looks past it too.
+    std::fs::remove_file(broken.join(".git")).unwrap();
+    std::fs::create_dir(broken.join(".git")).unwrap();
+    assert_eq!(r.guard_at(&worktree, false), None);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_symlinked_path_or_a_ceiling_does_not_hide_the_checkout_around() {
+    if git_is_too_old("a_symlinked_path_or_a_ceiling_does_not_hide_the_checkout_around") {
+        return;
+    }
+    let r = repo();
+    let worktree = r.worktree(&r.code, &r.code.join("inner").join("b"));
+    let link = r.home.join("shortcut");
+    std::os::unix::fs::symlink(&worktree, &link).unwrap();
+    assert!(r.guard_at(&link, false).unwrap().contains(ENCLOSED));
+    let out = r
+        .guard()
+        .env("GUARD_TEST_REPO", &worktree)
+        .env("GIT_CEILING_DIRECTORIES", r.code.canonicalize().unwrap())
+        .output()
+        .unwrap();
+    assert!(stderr(&out).contains(ENCLOSED), "{}", stderr(&out));
 }

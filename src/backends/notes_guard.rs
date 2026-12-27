@@ -8,6 +8,9 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 
 const EXCLUDE_LINE: &str = "/thoughts/";
+/// Finishes every sentence that offers real symlinks instead of junctions.
+pub const TURN_ON_SYMLINKS: &str = "turn on Developer Mode (Settings > System > For developers). \
+                                    Then run `hyprlayer thoughts init` again.";
 /// Older Git deletes through junctions in `worktree remove`.
 const OLDEST_SAFE_GIT: (u32, u32) = (2, 54);
 /// Any case, because Windows folders ignore it; also matches a plain file or link.
@@ -20,7 +23,7 @@ const SEARCH_IGNORE: &str = "!*\n";
 /// Git set up for `dir` alone: hooks export variables that would point it at another repo.
 pub fn git(dir: &Path) -> Command {
     let mut command = Command::new("git");
-    command.current_dir(dir);
+    command.current_dir(without_verbatim_prefix(dir));
     for var in [
         "GIT_ALTERNATE_OBJECT_DIRECTORIES",
         "GIT_COMMON_DIR",
@@ -43,6 +46,16 @@ pub fn git(dir: &Path) -> Command {
     command
 }
 
+/// Resolved Windows paths start with `\\?\`, which programs may not accept as a working folder.
+fn without_verbatim_prefix(path: &Path) -> PathBuf {
+    let plain = path.to_str().and_then(|path| {
+        path.strip_prefix(r"\\?\UNC\")
+            .map(|share| format!(r"\\{share}"))
+            .or_else(|| path.strip_prefix(r"\\?\").map(str::to_string))
+    });
+    plain.map_or_else(|| path.to_path_buf(), PathBuf::from)
+}
+
 /// Never downloads: a partial clone would otherwise fetch its missing history one tree at a time.
 fn checking_git(dir: &Path) -> Command {
     let mut command = git(dir);
@@ -50,8 +63,16 @@ fn checking_git(dir: &Path) -> Command {
     command
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Junctions {
+    /// About to be made, so any doubt refuses them.
+    New,
+    /// Already there and staying, so they get every guard even where new ones are refused.
+    Existing,
+}
+
 /// Puts both guards in place, or says why junctions aren't safe in this checkout.
-pub fn protect(code_repo: &Path, notes_root: Option<&Path>) -> Result<()> {
+pub fn protect(code_repo: &Path, notes_root: Option<&Path>, junctions: Junctions) -> Result<()> {
     let thoughts_dir = code_repo.join("thoughts");
     if !is_real_dir(&thoughts_dir)? {
         bail!(
@@ -71,10 +92,17 @@ pub fn protect(code_repo: &Path, notes_root: Option<&Path>) -> Result<()> {
             thoughts_dir.display()
         );
     }
+    let around = CheckoutsAround::of(code_repo);
+    if junctions == Junctions::New {
+        refuse_old_git(code_repo)?;
+        around.refuse()?;
+    }
     // Put back first, so a later refusal doesn't leave a guarded checkout weaker.
     if state == Guard::Ready {
         hold_index_lock(&thoughts_dir)?;
         keep_searchable(&thoughts_dir);
+        // Tried here too, because a refusal below would skip it; the last try reports a failure.
+        let _ = around.exclude_notes();
     }
     refuse_old_git(code_repo)?;
     refuse_tracked_thoughts(code_repo, Record::Update)?;
@@ -86,13 +114,163 @@ pub fn protect(code_repo: &Path, notes_root: Option<&Path>) -> Result<()> {
         hold_index_lock(&thoughts_dir)?;
         keep_searchable(&thoughts_dir);
     }
-    Ok(())
+    around.exclude_notes()?;
+    around.refuse()
+}
+
+/// The checkouts whose Git would reach a linked worktree's notes once the worktree is removed.
+#[derive(Default)]
+struct CheckoutsAround {
+    /// Each checkout's exclude file, and the line for these notes as seen from its top folder.
+    excludes: Vec<(PathBuf, String)>,
+    unread: Option<anyhow::Error>,
+}
+
+impl CheckoutsAround {
+    fn of(code_repo: &Path) -> Self {
+        let mut around = Self::default();
+        around.unread = around.walk_up(code_repo).err();
+        around
+    }
+
+    fn walk_up(&mut self, code_repo: &Path) -> Result<()> {
+        // An ordinary clone keeps its own `.git`, so Git outside it never reaches in.
+        if !is_linked_worktree(code_repo)? {
+            return Ok(());
+        }
+        let worktree = canonical(code_repo)?;
+        let mut folder = worktree.parent();
+        while let Some(dir) = folder {
+            let top = match working_folder_at(dir)? {
+                Repository::None => return Ok(()),
+                Repository::Bare => None,
+                Repository::Checkout(top) => Some(canonical(&top)?),
+            };
+            // A checkout configured to sit elsewhere, like a bare one, may itself be inside another.
+            let Some(top) =
+                top.and_then(|top| worktree.ancestors().skip(1).find(|above| *above == top))
+            else {
+                folder = dir.parent();
+                continue;
+            };
+            let inside = worktree.strip_prefix(top)?;
+            let exclude = common_git_dir(top)?.join("info").join("exclude");
+            self.excludes.push((exclude, exclude_line_for(inside)?));
+            if !is_linked_worktree(top)? {
+                return Ok(());
+            }
+            folder = top.parent();
+        }
+        Ok(())
+    }
+
+    /// Lowers the risk for junctions that are staying; `refuse` still applies to them.
+    fn exclude_notes(&self) -> Result<()> {
+        let mut result = Ok(());
+        for (exclude, line) in &self.excludes {
+            let added = add_exclude_line(exclude, line);
+            result = result.and(added);
+        }
+        result
+    }
+
+    fn notes_excluded(&self) -> bool {
+        self.excludes.iter().all(|(exclude, line)| {
+            fs::read(exclude).is_ok_and(|text| has_exclude_line(&text, line))
+        })
+    }
+
+    /// The wording is shared with the desktop app.
+    fn refuse(&self) -> Result<()> {
+        if !self.excludes.is_empty() {
+            bail!(
+                "This worktree is inside another Git checkout. Once it is removed, Git there can \
+                 delete your notes. Put the worktree outside that folder, or {TURN_ON_SYMLINKS}"
+            );
+        }
+        if let Some(error) = &self.unread {
+            bail!(
+                "Couldn't tell whether this worktree is inside another Git checkout, where Git \
+                 could delete your notes ({error:#}). Fix that, or {TURN_ON_SYMLINKS}"
+            );
+        }
+        Ok(())
+    }
+}
+
+enum Repository {
+    None,
+    Bare,
+    Checkout(PathBuf),
+}
+
+fn working_folder_at(dir: &Path) -> Result<Repository> {
+    let rev_parse = |question: &str| {
+        checking_git(dir)
+            // English, so "no repository" can be told from a repository Git won't read.
+            .env("LC_ALL", "C")
+            .env("GIT_DISCOVERY_ACROSS_FILESYSTEM", "1")
+            .env_remove("GIT_CEILING_DIRECTORIES")
+            // Only reads, so a setting against running Git in bare repositories needn't stop it.
+            .args(["-c", "safe.bareRepository=all", "rev-parse", question])
+            .output()
+            .context("Failed to run git")
+    };
+    let inside = rev_parse("--is-inside-work-tree")?;
+    if !inside.status.success() {
+        let stderr = String::from_utf8_lossy(&inside.stderr);
+        if stderr.contains("not a git repository (or any") {
+            return Ok(Repository::None);
+        }
+        bail!("Git in {} says: {}", dir.display(), stderr.trim());
+    }
+    if inside.stdout.trim_ascii() != b"true" {
+        return Ok(Repository::Bare);
+    }
+    let top = rev_parse("--show-toplevel")?;
+    if !top.status.success() {
+        let stderr = String::from_utf8_lossy(&top.stderr);
+        bail!("Git in {} says: {}", dir.display(), stderr.trim());
+    }
+    Ok(Repository::Checkout(path_from(top)?))
+}
+
+/// Resolves links and case, so one spelling of a folder can be found inside another.
+fn canonical(path: &Path) -> Result<PathBuf> {
+    fs::canonicalize(path).with_context(|| format!("Couldn't resolve {}", path.display()))
+}
+
+fn is_linked_worktree(checkout: &Path) -> Result<bool> {
+    let output =
+        run(checking_git(checkout).args(["rev-parse", "--path-format=absolute", "--git-dir"]))?;
+    Ok(canonical(&path_from(output)?)? != canonical(&common_git_dir(checkout)?)?)
+}
+
+/// `inside` is the way from a checkout's top folder to the worktree.
+fn exclude_line_for(inside: &Path) -> Result<String> {
+    let mut line = String::from("/");
+    for part in inside.components() {
+        let name = part
+            .as_os_str()
+            .to_str()
+            .filter(|name| !name.contains(['\n', '\r']))
+            .with_context(|| format!("{} can't be named in an ignore file", inside.display()))?;
+        for character in name.chars() {
+            if matches!(character, '[' | '*' | '?' | '\\') {
+                line.push('\\');
+            }
+            line.push(character);
+        }
+        line.push('/');
+    }
+    Ok(line + "thoughts/")
 }
 
 /// What is wrong with a checkout that has junctions, found without writing anything.
 pub fn problems(code_repo: &Path) -> Vec<String> {
     let mut found = Vec::new();
-    if !guards_in_place(code_repo).unwrap_or(false) {
+    let around = CheckoutsAround::of(code_repo);
+    if !guards_in_place(code_repo).unwrap_or(false) || !around.notes_excluded() {
         found.push(
             "The files that keep Git away from your notes are missing or incomplete. Run \
              `hyprlayer thoughts sync` to put them back."
@@ -105,6 +283,9 @@ pub fn problems(code_repo: &Path) -> Vec<String> {
     if let Err(error) = risks {
         found.push(format!("{error:#}"));
     }
+    if let Err(error) = around.refuse() {
+        found.push(format!("{error:#}"));
+    }
     found
 }
 
@@ -113,15 +294,16 @@ fn guards_in_place(code_repo: &Path) -> Result<bool> {
     Ok(is_real_dir(&thoughts_dir)?
         && guard_state(&thoughts_dir)? == Guard::Ready
         && fs::symlink_metadata(thoughts_dir.join(".git").join("index.lock")).is_ok()
-        && has_exclude_line(&fs::read(
-            common_git_dir(code_repo)?.join("info").join("exclude"),
-        )?))
+        && has_exclude_line(
+            &fs::read(common_git_dir(code_repo)?.join("info").join("exclude"))?,
+            EXCLUDE_LINE,
+        ))
 }
 
 /// Without our exclude line this would only repeat that the guards are missing.
 fn refuse_reincluded_unless_unguarded(code_repo: &Path) -> Result<()> {
     let exclude = common_git_dir(code_repo)?.join("info").join("exclude");
-    if fs::read(exclude).is_ok_and(|text| has_exclude_line(&text)) {
+    if fs::read(exclude).is_ok_and(|text| has_exclude_line(&text, EXCLUDE_LINE)) {
         refuse_reincluded_thoughts(code_repo)?;
     }
     Ok(())
@@ -396,36 +578,43 @@ fn lines_of(output: &Output) -> Vec<String> {
 
 /// Shared by every worktree of the repository.
 fn common_git_dir(code_repo: &Path) -> Result<PathBuf> {
-    let output = run(checking_git(code_repo).args([
+    path_from(run(checking_git(code_repo).args([
         "rev-parse",
         "--path-format=absolute",
         "--git-common-dir",
-    ]))?;
-    let path = String::from_utf8(output.stdout).context("The Git folder isn't UTF-8")?;
+    ]))?)
+}
+
+fn path_from(output: Output) -> Result<PathBuf> {
+    let path = String::from_utf8(output.stdout).context("A folder's name isn't UTF-8")?;
     Ok(PathBuf::from(path.trim_end_matches(['\r', '\n'])))
 }
 
 fn exclude_from_code_repo(code_repo: &Path) -> Result<()> {
-    let info = common_git_dir(code_repo)?.join("info");
-    let exclude = info.join("exclude");
-
-    append_exclude_line(&info, &exclude)
-        .with_context(|| format!("Couldn't add `{EXCLUDE_LINE}` to {}", exclude.display()))
+    let exclude = common_git_dir(code_repo)?.join("info").join("exclude");
+    add_exclude_line(&exclude, EXCLUDE_LINE)
 }
 
-fn has_exclude_line(text: &[u8]) -> bool {
+fn add_exclude_line(exclude: &Path, line: &str) -> Result<()> {
+    append_exclude_line(exclude, line)
+        .with_context(|| format!("Couldn't add `{line}` to {}", exclude.display()))
+}
+
+fn has_exclude_line(text: &[u8], line: &str) -> bool {
     text.split(|&byte| byte == b'\n')
-        .any(|line| line.trim_ascii_end() == EXCLUDE_LINE.as_bytes())
+        .any(|found| found.trim_ascii_end() == line.as_bytes())
 }
 
-fn append_exclude_line(info: &Path, exclude: &Path) -> io::Result<()> {
-    fs::create_dir_all(info)?;
+fn append_exclude_line(exclude: &Path, line: &str) -> io::Result<()> {
+    if let Some(info) = exclude.parent() {
+        fs::create_dir_all(info)?;
+    }
     let current = match fs::read(exclude) {
         Ok(current) => current,
         Err(error) if error.kind() == io::ErrorKind::NotFound => Vec::new(),
         Err(error) => return Err(error),
     };
-    if has_exclude_line(&current) {
+    if has_exclude_line(&current, line) {
         return Ok(());
     }
     let ending = if current.windows(2).any(|pair| pair == b"\r\n") {
@@ -443,7 +632,7 @@ fn append_exclude_line(info: &Path, exclude: &Path) -> io::Result<()> {
         .create(true)
         .append(true)
         .open(exclude)?
-        .write_all(format!("{gap}{EXCLUDE_LINE}{ending}").as_bytes())
+        .write_all(format!("{gap}{line}{ending}").as_bytes())
 }
 
 fn refuse_reincluded_thoughts(code_repo: &Path) -> Result<()> {

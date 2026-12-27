@@ -5,7 +5,7 @@ use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 
-use super::notes_guard;
+use super::notes_guard::{self, Junctions};
 
 /// Build the `KEY=VALUE` pair to pass as `<cli> mcp add -e <pair>`.
 ///
@@ -196,7 +196,7 @@ pub fn setup_symlinks_into(root: &Path, code_repo: &Path, dirs: &FilesystemDirs)
     let mut protected = false;
     let mut protect = || {
         if !protected {
-            notes_guard::protect(code_repo, Some(root))?;
+            notes_guard::protect(code_repo, Some(root), Junctions::New)?;
             protected = true;
         }
         Ok(())
@@ -443,11 +443,11 @@ fn create_link(target: &Path, link: &Path, protect: &mut dyn FnMut() -> Result<(
             )
         });
     }
-    protect().context(
-        "Windows refused a symlink, and a junction isn't safe here. Turn on Developer Mode \
-         (Settings > System > For developers) or fix the cause below, then run \
-         `hyprlayer thoughts init` again",
-    )?;
+    protect().map_err(|cause| {
+        anyhow::anyhow!(offer_symlinks(&format!(
+            "Windows refused a symlink, and a junction isn't safe here. {cause:#}"
+        )))
+    })?;
     Ok(create_junction(target, link)?)
 }
 
@@ -546,7 +546,7 @@ pub fn protect_existing_junctions(code_repo: &Path, notes_root: Option<&Path>) {
     if !has_junction(code_repo) {
         return;
     }
-    if let Err(error) = notes_guard::protect(code_repo, notes_root) {
+    if let Err(error) = notes_guard::protect(code_repo, notes_root, Junctions::Existing) {
         eprintln!("{}", junction_warning(&format!("{error:#}")));
     }
 }
@@ -571,13 +571,21 @@ fn has_junction(code_repo: &Path) -> bool {
 }
 
 fn junction_warning(problem: &str) -> String {
-    format!(
-        "Warning: Git commands in this repository could delete your notes. {problem}\n\
-         To use real symlinks instead, turn on Developer Mode (Settings > System > For \
-         developers), then run `hyprlayer thoughts init` again."
-    )
+    offer_symlinks(&format!(
+        "Warning: Git commands in this repository could delete your notes. {problem}"
+    ))
     .yellow()
     .to_string()
+}
+
+/// Adds the way out, unless the problem already gives it.
+fn offer_symlinks(problem: &str) -> String {
+    let offer = notes_guard::TURN_ON_SYMLINKS;
+    if problem.contains(offer) {
+        problem.to_string()
+    } else {
+        format!("{problem}\nTo use real symlinks instead, {offer}")
+    }
 }
 
 /// Unlinks everything in `thoughts/` first, so its guard never goes while a junction remains.
