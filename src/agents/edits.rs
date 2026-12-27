@@ -153,11 +153,14 @@ fn dropped_edits<'a>(
             );
         }
     }
-    let mut edits = Vec::new();
+    // By path: one link can point inside another's folder.
+    let mut edits = BTreeMap::new();
     for path in dropped {
-        edits.extend(store_edits(&path, store_root, Some(known))?);
+        for edit in store_edits(&path, store_root, Some(known))? {
+            edits.insert(edit.path.clone(), edit);
+        }
     }
-    Ok(edits)
+    Ok(edits.into_values().collect())
 }
 
 fn backups_root(store_root: &Path) -> PathBuf {

@@ -275,6 +275,49 @@ fn an_upgrade_saves_edits_made_through_either_kind_of_link() {
 }
 
 #[test]
+fn an_edit_reached_through_two_links_is_saved_once() {
+    let sandbox = Sandbox::on_an_old_version(Kind::Symlink);
+    sandbox.bundle(
+        OLD,
+        "claude",
+        &[
+            ("agents/a.md", "old a\n"),
+            ("agents/gone.md", "old gone\n"),
+            ("skills/review/SKILL.md", "old review\n"),
+            ("skills/review/run.sh", "old run\n"),
+            ("skills/review/refs/guide.md", "old guide\n"),
+        ],
+    );
+    // Their own shortcut into the installed skill.
+    symlink(
+        sandbox.store(OLD).join("claude/skills/review/refs"),
+        sandbox.path(".claude/skills/refs"),
+    )
+    .unwrap();
+    sandbox.edit(".claude/skills/review/refs/guide.md", "my guide\n");
+    let status = sandbox.ok(&["ai", "status", "--json", "--read-only"]);
+    let status: serde_json::Value = serde_json::from_slice(&status.stdout).unwrap();
+    assert_eq!(status["edited"].as_array().unwrap().len(), 1, "{status}");
+
+    let out = sandbox.ok(&["ai", "reinstall"]);
+
+    assert_eq!(
+        sandbox.saved(),
+        expect(&[(".claude/skills/review/refs/guide.md", "my guide\n")])
+    );
+    let lines = saved_lines(&out);
+    assert_eq!(lines.len(), 1, "{}", text(&out));
+    assert!(
+        lines[0].contains("Saved 1 edited agent file in"),
+        "{lines:?}"
+    );
+    assert_eq!(
+        sandbox.read(".claude/skills/review/SKILL.md"),
+        "new review\n"
+    );
+}
+
+#[test]
 fn unchanged_files_are_never_saved() {
     for kind in [Kind::Symlink, Kind::HardLink] {
         let sandbox = Sandbox::on_an_old_version(kind);
