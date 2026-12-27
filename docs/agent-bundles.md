@@ -30,7 +30,8 @@ guidance.
 A hard link looks like an ordinary file. Hyprlayer treats one as its own only
 when it is the same file as one of the same name in the store, so an editor that
 saves by replacing the file makes it yours. Editing it in place changes the
-store's copy, which `hyprlayer ai reinstall` downloads again.
+store's copy, through a symlink too; see
+[Your edits are kept](#your-edits-are-kept) for what happens then.
 
 ## Choosing a version
 
@@ -71,24 +72,64 @@ and `antigravity`, each `linked` when every folder it reads is healthy.
 | `~/.agents/skills` | Codex, OpenCode, Antigravity |
 | `~/.codex/skills`, `~/.codex/agents` | Codex |
 
+`edited` lists files edited in place and files added inside an installed skill
+folder, or `[]`:
+
+```json
+"edited": [{ "path": "/Users/me/.claude/agents/herald.md", "affects": ["claude"] }]
+```
+
+`affects` names every provider that reads the edited copy. A skill that several
+folders share is listed once, with all their readers. A file that can't be read
+is listed too, since it can't be proven unchanged. Ask with `--read-only`:
+without it, the startup checks may already have saved and replaced the edit, and
+the list is then empty. See [Your edits are kept](#your-edits-are-kept).
+
 A healthy junction that Windows refuses to follow over ssh is judged by its
 stored target, so it still counts as linked.
 
 ## Conflicts
 
 A file, folder or link of yours at a name Hyprlayer ships is listed in
-`conflicts`. So is a whole link folder that is itself a link. You choose:
+`conflicts`. So is a whole link folder that is itself a link, and an entry that
+can't be read, since Hyprlayer can't tell whose it is. A reinstall or upgrade
+stops at an unreadable entry until you make it readable or settle it. You choose:
 
 ```bash
 hyprlayer ai resolve --replace <path> --keep <path> [--no-backup] [--json]
 ```
 
 `--replace` moves yours to `agent-backups/<time>/` in Hyprlayer's config folder
-and links ours; a linked folder moves only the link. `--keep` records the path
-in `agentsKept`: it counts as healthy and updates leave it alone until the file
-is gone or you replace it. Every choice in one call is applied, or none.
+and links ours; a linked folder moves only the link. `--no-backup` covers only
+the paths you name: other edits it would drop are still saved. `--keep` records
+the path in `agentsKept`: it counts as healthy and updates leave it alone until
+the file is gone or you replace it. Every choice in one call is applied, or
+none.
 
 ## Your edits are kept
+
+**Editing an installed file in place is not a lasting change.** The edit is
+saved, then replaced with Hyprlayer's copy at the next check, which most
+`hyprlayer` commands run on startup. Files you add inside an installed skill
+folder stay until a reinstall or upgrade replaces it, and are saved then. Either
+way one line says how many files were saved and where:
+`agent-backups/<time>/` in Hyprlayer's config folder, under `.claude` or
+`.codex`. A skill that several folders share is saved once, under `.claude`.
+Edits from more than one version get a folder per version.
+
+To keep a change for good, put the saved file in an agent or skill with a new
+name. Hyprlayer never touches those. Copy files, not an installed agent or skill
+itself: that can be a link, and a copied link is still Hyprlayer's and is
+removed. For a whole skill, `cp -RL` copies the files.
+
+If a backup can't be made, nothing is changed: `ai reinstall` stops with the
+reason, while a startup check warns and lets your command run. A failed download
+also leaves the edit where it is. `hyprlayer ai status --read-only` lists files
+edited in place without replacing them.
+
+Each version is compared with its own manifest. If that is missing or damaged,
+every file Hyprlayer can't recognise is saved. Deleted files are put back, and
+`.DS_Store` and `Thumbs.db` are ignored.
 
 Installs never replace a personal file or an external link that occupies a
 managed name. They leave the collision in place, report the incomplete pair,

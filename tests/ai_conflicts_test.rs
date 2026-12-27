@@ -210,12 +210,20 @@ impl Sandbox {
     }
 }
 
-/// A folder that refuses changes until dropped.
+/// A path that refuses changes, or reads too, until dropped.
 struct Locked(PathBuf);
 
 impl Locked {
     fn new(path: PathBuf) -> Self {
-        fs::set_permissions(&path, fs::Permissions::from_mode(0o555)).unwrap();
+        Self::with_mode(path, 0o555)
+    }
+
+    fn unreadable(path: PathBuf) -> Self {
+        Self::with_mode(path, 0o000)
+    }
+
+    fn with_mode(path: PathBuf, mode: u32) -> Self {
+        fs::set_permissions(&path, fs::Permissions::from_mode(mode)).unwrap();
         Self(path)
     }
 }
@@ -731,6 +739,163 @@ fn a_linked_folder_is_one_conflict_and_only_the_link_moves() {
             .count(),
         1
     );
+}
+
+#[test]
+fn a_kept_folder_link_into_the_store_stays_kept() {
+    let sandbox = Sandbox::downloaded();
+    let folder = sandbox.path(".agents/skills");
+    fs::create_dir_all(folder.parent().unwrap()).unwrap();
+    symlink(sandbox.store().join("claude/skills"), &folder).unwrap();
+
+    let out = sandbox.resolved(&[("--keep", ".agents/skills")]);
+
+    let kept = json!([conflict(
+        sandbox.str(".agents/skills"),
+        "codex",
+        &["codex", "opencode", "antigravity"],
+        "link",
+        true
+    )]);
+    assert_eq!(out["conflicts"], kept);
+    assert_eq!(out["installed"], true);
+    sandbox.ok(&["ai", "status"]);
+    sandbox.ok(&["ai", "reinstall"]);
+    assert_eq!(sandbox.status()["conflicts"], kept);
+    assert!(folder.is_symlink());
+    assert_eq!(
+        sandbox.read_config()["agentsKept"],
+        json!([sandbox.str(".agents/skills")])
+    );
+
+    // Once it is a real folder, it is Hyprlayer's to fill again.
+    fs::remove_file(&folder).unwrap();
+    fs::create_dir(&folder).unwrap();
+    sandbox.ok(&["ai", "status"]);
+    assert_eq!(sandbox.status()["conflicts"], json!([]));
+    assert!(sandbox.is_link_to_store(".agents/skills/commit"));
+}
+
+/// A file and a skill folder of theirs that can't be read, beside ones that can.
+fn with_unreadable_files() -> (Sandbox, [Locked; 2]) {
+    let sandbox = with_personal_files();
+    sandbox.write(".claude/agents/b.md", "my b\n");
+    sandbox.write(".claude/skills/code_review/SKILL.md", "my review\n");
+    let locked = [".claude/agents/b.md", ".claude/skills/code_review"]
+        .map(|path| Locked::unreadable(sandbox.path(path)));
+    (sandbox, locked)
+}
+
+#[test]
+fn an_unreadable_entry_is_a_conflict_and_hides_no_other() {
+    let (sandbox, locked) = with_unreadable_files();
+
+    let status = sandbox.status();
+
+    let listed: Vec<_> = status["conflicts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|c| (c["path"].as_str().unwrap(), c["kind"].as_str().unwrap()))
+        .collect();
+    let paths = [
+        (sandbox.str(".agents/skills/commit"), "folder"),
+        (sandbox.str(".claude/agents/a.md"), "file"),
+        (sandbox.str(".claude/agents/b.md"), "file"),
+        (sandbox.str(".claude/skills/code_review"), "folder"),
+        (sandbox.str(".claude/skills/commit"), "folder"),
+        (sandbox.str(".codex/agents/a.toml"), "link"),
+    ];
+    let paths: Vec<_> = paths.iter().map(|(p, kind)| (p.as_str(), *kind)).collect();
+    assert_eq!(listed, paths);
+
+    // The others can still be settled.
+    let out = sandbox.resolved(&[
+        ("--replace", ".claude/agents/a.md"),
+        ("--keep", ".claude/skills/commit"),
+    ]);
+    assert_eq!(out["installed"], false, "{out}");
+    assert!(sandbox.is_link_to_store(".claude/agents/a.md"));
+    drop(locked);
+    assert_eq!(sandbox.read(".claude/agents/b.md"), "my b\n");
+    assert_eq!(
+        sandbox.read(".claude/skills/code_review/SKILL.md"),
+        "my review\n"
+    );
+}
+
+#[test]
+fn a_reinstall_stops_at_an_unreadable_entry_until_it_is_settled() {
+    let (sandbox, locked) = with_unreadable_files();
+    write(&sandbox.config.join(".agents.lock"), "");
+
+    let out = sandbox.run(&["ai", "reinstall"]);
+
+    assert!(!out.status.success(), "{}", text(&out));
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains(&sandbox.str(".claude/skills/code_review")),
+        "{stderr}"
+    );
+    assert!(stderr.contains("hyprlayer ai resolve"), "{stderr}");
+    assert!(!sandbox.path(".codex/skills").exists());
+
+    sandbox.resolved(&[
+        ("--keep", ".agents/skills/commit"),
+        ("--keep", ".claude/agents/a.md"),
+        ("--keep", ".claude/agents/b.md"),
+        ("--keep", ".claude/skills/code_review"),
+        ("--keep", ".claude/skills/commit"),
+        ("--keep", ".codex/agents/a.toml"),
+    ]);
+    sandbox.ok(&["ai", "reinstall"]);
+    drop(locked);
+    assert_eq!(sandbox.read(".claude/agents/b.md"), "my b\n");
+}
+
+#[test]
+fn replacing_an_unreadable_entry_backs_it_up_or_changes_nothing() {
+    let (sandbox, [file, folder]) = with_unreadable_files();
+    write(&sandbox.config.join(".agents.lock"), "");
+
+    // The folder can't be moved, so the file beside it isn't either.
+    let refused = sandbox.resolve(&[
+        ("--replace", ".claude/agents/b.md"),
+        ("--replace", ".claude/skills/code_review"),
+    ]);
+    assert_eq!(refused.status.code(), Some(1), "{}", text(&refused));
+    assert!(sandbox.backups().is_empty());
+    assert!(!sandbox.path(".codex/skills").exists());
+
+    let out = sandbox.resolved(&[("--replace", ".claude/agents/b.md")]);
+    let backup = PathBuf::from(out["replaced"][0]["backup"].as_str().unwrap());
+    fs::set_permissions(&backup, fs::Permissions::from_mode(0o644)).unwrap();
+    assert_eq!(fs::read_to_string(backup).unwrap(), "my b\n");
+    assert!(sandbox.is_link_to_store(".claude/agents/b.md"));
+    std::mem::forget(file);
+    drop(folder);
+    assert_eq!(
+        sandbox.read(".claude/skills/code_review/SKILL.md"),
+        "my review\n"
+    );
+}
+
+#[test]
+fn an_unreadable_file_that_cannot_be_copied_to_another_drive_stays() {
+    let (sandbox, locked) = with_unreadable_files();
+    let drive = OtherDrive::new();
+    let backups = drive.path.join("backups");
+    fs::create_dir(&backups).unwrap();
+    symlink(&backups, sandbox.config.join("agent-backups")).unwrap();
+
+    let out = sandbox.resolve(&[("--replace", ".claude/agents/b.md")]);
+
+    assert_eq!(out.status.code(), Some(1), "{}", text(&out));
+    assert!(text(&out).contains("Failed to back up"), "{}", text(&out));
+    assert_eq!(fs::read_dir(&backups).unwrap().count(), 0);
+    drop(locked);
+    assert_eq!(sandbox.read(".claude/agents/b.md"), "my b\n");
+    assert!(!sandbox.path(".codex/skills").exists());
 }
 
 #[test]
