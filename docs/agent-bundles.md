@@ -19,10 +19,19 @@ matching Omarchy's mixed-directory convention: Hyprlayer creates the native
 directory and links each named entry into it without replacing unrelated
 skills or agents. Claude skills go to `~/.claude/skills`; Codex-compatible
 skills go to both `~/.agents/skills` and `~/.codex/skills`, as Omarchy does;
-custom agents go to each harness's `agents` directory. Windows uses directory
-junctions where a directory symlink is unavailable, while file entries remain
-symlinks. If Windows does not permit file symlinks, setup stops with Developer
-Mode/elevation guidance instead of silently creating divergent copies.
+custom agents go to each harness's `agents` directory.
+
+Windows refuses symlinks without Developer Mode or elevation. Directory entries
+then become junctions and file entries hard links: one file under two names, so
+never a copy that drifts. A hard link can't cross drives; if the store and the
+harness folder are on different ones, setup stops with Developer Mode/elevation
+guidance.
+
+A hard link looks like an ordinary file. Hyprlayer treats one as its own only
+when it is the same file as one of the same name in the store, so an editor that
+saves by replacing the file makes it yours. Editing it in place changes the
+store's copy, through a symlink too; see
+[Your edits are kept](#your-edits-are-kept) for what happens then.
 
 ## Choosing a version
 
@@ -44,11 +53,87 @@ needs a newer CLI than the one running.
 startup, and its result is cached for an hour — repeated calls do not spend the
 unauthenticated rate-limit budget.
 
+## Status without side effects
+
+```bash
+hyprlayer ai status --json --read-only
+```
+
+Plain `ai status` runs the startup checks first, which can download and link the
+agent files. `--read-only` writes nothing at all.
+
+Besides `platforms`, the JSON lists `providers`: `claude`, `codex`, `opencode`
+and `antigravity`, each `linked` when every folder it reads is healthy.
+
+| Folder | Read by |
+|---|---|
+| `~/.claude/skills` | Claude Code, OpenCode |
+| `~/.claude/agents` | Claude Code |
+| `~/.agents/skills` | Codex, OpenCode, Antigravity |
+| `~/.codex/skills`, `~/.codex/agents` | Codex |
+
+`edited` lists files edited in place and files added inside an installed skill
+folder, or `[]`:
+
+```json
+"edited": [{ "path": "/Users/me/.claude/agents/herald.md", "affects": ["claude"] }]
+```
+
+`affects` names every provider that reads the edited copy. A skill that several
+folders share is listed once, with all their readers. A file that can't be read
+is listed too, since it can't be proven unchanged. Ask with `--read-only`:
+without it, the startup checks may already have saved and replaced the edit, and
+the list is then empty. See [Your edits are kept](#your-edits-are-kept).
+
+A healthy junction that Windows refuses to follow over ssh is judged by its
+stored target, so it still counts as linked.
+
+## Conflicts
+
+A file, folder or link of yours at a name Hyprlayer ships is listed in
+`conflicts`. So is a whole link folder that is itself a link, and an entry that
+can't be read, since Hyprlayer can't tell whose it is. A reinstall or upgrade
+stops at an unreadable entry until you make it readable or settle it. You choose:
+
+```bash
+hyprlayer ai resolve --replace <path> --keep <path> [--no-backup] [--json]
+```
+
+`--replace` moves yours to `agent-backups/<time>/` in Hyprlayer's config folder
+and links ours; a linked folder moves only the link. `--no-backup` covers only
+the paths you name: other edits it would drop are still saved. `--keep` records
+the path in `agentsKept`: it counts as healthy and updates leave it alone until
+the file is gone or you replace it. Every choice in one call is applied, or
+none.
+
 ## Your edits are kept
+
+**Editing an installed file in place is not a lasting change.** The edit is
+saved, then replaced with Hyprlayer's copy at the next check, which most
+`hyprlayer` commands run on startup. Files you add inside an installed skill
+folder stay until a reinstall or upgrade replaces it, and are saved then. Either
+way one line says how many files were saved and where:
+`agent-backups/<time>/` in Hyprlayer's config folder, under `.claude` or
+`.codex`. A skill that several folders share is saved once, under `.claude`.
+Edits from more than one version get a folder per version.
+
+To keep a change for good, put the saved file in an agent or skill with a new
+name. Hyprlayer never touches those. Copy files, not an installed agent or skill
+itself: that can be a link, and a copied link is still Hyprlayer's and is
+removed. For a whole skill, `cp -RL` copies the files.
+
+If a backup can't be made, nothing is changed: `ai reinstall` stops with the
+reason, while a startup check warns and lets your command run. A failed download
+also leaves the edit where it is. `hyprlayer ai status --read-only` lists files
+edited in place without replacing them.
+
+Each version is compared with its own manifest. If that is missing or damaged,
+every file Hyprlayer can't recognise is saved. Deleted files are put back, and
+`.DS_Store` and `Thumbs.db` are ignored.
 
 Installs never replace a personal file or an external link that occupies a
 managed name. They leave the collision in place, report the incomplete pair,
-and wait for you to resolve it. On the first store-mode install, exact
+and wait for you to resolve it (see [Conflicts](#conflicts)). On the first store-mode install, exact
 digest-matched copies from older Hyprlayer releases are migrated to links;
 anything modified is treated as personal and kept. The desktop presents
 store-backed agents as read-only System entries, so customizations are made by
