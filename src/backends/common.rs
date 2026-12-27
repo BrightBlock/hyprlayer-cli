@@ -131,10 +131,11 @@ fn is_half_made_link(path: &Path) -> bool {
 fn thoughts_links(root: &Path, code_repo: &Path, dirs: &FilesystemDirs) -> [(PathBuf, PathBuf); 3] {
     let thoughts_dir = code_repo.join("thoughts");
     let project = root.join(dirs.repos_dir).join(dirs.mapped_name);
+    // `shared` goes last: until it moves, a retry can still tell which project came before.
     [
         (thoughts_dir.join(dirs.user), project.join(dirs.user)),
-        (thoughts_dir.join("shared"), project.join("shared")),
         (thoughts_dir.join("global"), root.join(dirs.global_dir)),
+        (thoughts_dir.join("shared"), project.join("shared")),
     ]
 }
 
@@ -182,12 +183,119 @@ pub fn setup_symlinks_into(root: &Path, code_repo: &Path, dirs: &FilesystemDirs)
         ThoughtsDir::Foreign => return Err(foreign_thoughts_error(&thoughts_dir)),
     }
 
-    for (link, target) in thoughts_links(root, code_repo, dirs) {
-        if !link_points_to(&link, &target) {
-            replace_link(&target, &link)?;
+    let links = thoughts_links(root, code_repo, dirs);
+    let obsolete = obsolete_links(&thoughts_dir, root, dirs, &links)?;
+    let moved = links.iter().any(|(link, target)| {
+        stored_target(link).is_some_and(|previous| !same_path(&previous, target))
+    });
+
+    for (link, target) in &links {
+        if !link_points_to(link, target) {
+            replace_link(target, link)?;
         }
     }
+    for link in &obsolete {
+        remove_link_if_present(link)?;
+    }
+    if (moved || !obsolete.is_empty()) && !clear_search_copies(&thoughts_dir.join("searchable")) {
+        println!(
+            "{}",
+            "Search may show old notes until `hyprlayer thoughts sync` runs.".yellow()
+        );
+    }
     Ok(())
+}
+
+/// Links an earlier init made for a user or project that is no longer wanted.
+fn obsolete_links(
+    thoughts_dir: &Path,
+    root: &Path,
+    dirs: &FilesystemDirs,
+    wanted: &[(PathBuf, PathBuf)],
+) -> Result<Vec<PathBuf>> {
+    let repos_path = root.join(dirs.repos_dir);
+    let project = repos_path.join(dirs.mapped_name);
+    let previous_project = stored_target(&thoughts_dir.join("shared"))
+        .filter(|target| target.file_name() == Some(OsStr::new("shared")))
+        .and_then(|target| target.parent().map(Path::to_path_buf));
+    let same_user = fs::symlink_metadata(thoughts_dir.join(dirs.user)).is_ok();
+
+    let mut obsolete = Vec::new();
+    for entry in fs::read_dir(thoughts_dir)? {
+        let link = entry?.path();
+        let Some(target) = stored_target(&link) else {
+            continue;
+        };
+        // Comparing targets too keeps `Sam` when `sam` is the same link on a caseless disk.
+        if wanted
+            .iter()
+            .any(|(name, wanted)| *name == link || same_path(&target, wanted))
+        {
+            continue;
+        }
+        // Init only ever links `<name>` to `<project>/<name>`.
+        let Some(parent) = target
+            .parent()
+            .filter(|_| target.file_name() == link.file_name())
+        else {
+            continue;
+        };
+        // With the user unchanged, another name in this project is a link someone added.
+        if same_user && same_path(parent, &project) {
+            continue;
+        }
+        let from_previous = previous_project
+            .as_deref()
+            .is_some_and(|previous| same_path(parent, previous));
+        let from_repos = parent
+            .parent()
+            .is_some_and(|repos| same_path(repos, &repos_path));
+        if from_previous || from_repos {
+            obsolete.push(link);
+        }
+    }
+    Ok(obsolete)
+}
+
+/// Deletes only files with another name, so nothing is lost; false if any file had to stay.
+fn clear_search_copies(dir: &Path) -> bool {
+    match fs::symlink_metadata(dir) {
+        Ok(metadata) if metadata.is_dir() => {}
+        Ok(_) => return true,
+        Err(error) => return error.kind() == io::ErrorKind::NotFound,
+    }
+    let Ok(entries) = fs::read_dir(dir) else {
+        return false;
+    };
+    let mut cleared = true;
+    for entry in entries {
+        let Ok((entry, kind)) = entry.and_then(|entry| entry.file_type().map(|kind| (entry, kind)))
+        else {
+            cleared = false;
+            continue;
+        };
+        let path = entry.path();
+        if kind.is_dir() {
+            cleared &= clear_search_copies(&path);
+        } else if kind.is_file() && !is_system_file(&entry.file_name()) {
+            cleared &= has_another_name(&path) && fs::remove_file(&path).is_ok();
+        }
+    }
+    // Refuses a folder that still holds something, which is the point.
+    let _ = fs::remove_dir(dir);
+    cleared
+}
+
+/// False when the count can't be read, so the file is kept.
+fn has_another_name(file: &Path) -> bool {
+    #[cfg(unix)]
+    let count = {
+        use std::os::unix::fs::MetadataExt;
+        fs::symlink_metadata(file).map(|metadata| metadata.nlink())
+    };
+    #[cfg(windows)]
+    let count = windows_volume::link_count(file);
+    count.is_ok_and(|count| count > 1)
 }
 
 /// Makes the new link before moving the old one, so a failure keeps what worked.
@@ -327,9 +435,11 @@ fn create_junction(target: &Path, link: &Path) -> io::Result<()> {
 mod windows_volume {
     use std::ffi::OsString;
     use std::os::windows::ffi::{OsStrExt, OsStringExt};
+    use std::os::windows::io::AsRawHandle;
     use std::path::{Component, Path, PathBuf, Prefix};
     use windows_sys::Win32::Storage::FileSystem::{
-        GetDriveTypeW, GetVolumeInformationW, GetVolumePathNameW,
+        BY_HANDLE_FILE_INFORMATION, GetDriveTypeW, GetFileInformationByHandle,
+        GetVolumeInformationW, GetVolumePathNameW,
     };
     use windows_sys::Win32::System::SystemServices::FILE_SUPPORTS_REPARSE_POINTS;
     use windows_sys::Win32::System::WindowsProgramming::{
@@ -378,6 +488,17 @@ mod windows_volume {
             let kind = unsafe { GetDriveTypeW(wide(&root).as_ptr()) };
             matches!(kind, DRIVE_FIXED | DRIVE_REMOVABLE | DRIVE_RAMDISK)
         })
+    }
+
+    /// How many names a file has; std's own accessor is unstable on Windows.
+    pub fn link_count(file: &Path) -> std::io::Result<u32> {
+        let file = std::fs::File::open(file)?;
+        let mut info = BY_HANDLE_FILE_INFORMATION::default();
+        // SAFETY: the handle outlives the call and `info` is a valid out-parameter.
+        if unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) } == 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        Ok(info.nNumberOfLinks)
     }
 
     /// The drive holding `path`, if it is one that can't store links at all.

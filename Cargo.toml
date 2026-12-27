@@ -58,8 +58,9 @@ enable-ansi-support = "0.2"
 # Windows. Managed directory entries and the Codex skill bridge fall back to
 # junctions; managed files deliberately remain true symlinks.
 junction = "2.0.0"
-# Drive type and filesystem checks, to pick a junction or a symlink for `thoughts/`.
+# Drive and filesystem checks for `thoughts/` links, and hard-link counts for `searchable/`.
 windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
     "Win32_Storage_FileSystem",
     "Win32_System_SystemServices",
     "Win32_System_WindowsProgramming",

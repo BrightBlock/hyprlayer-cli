@@ -96,9 +96,13 @@ impl Fixture {
     }
 
     fn assert_linked_to(&self, project: &str) {
+        self.assert_user_linked_to("sam", project);
+    }
+
+    fn assert_user_linked_to(&self, user: &str, project: &str) {
         let global = self.profile.join("thoughts").join("global");
         for (name, target) in [
-            ("sam", self.project(project).join("sam")),
+            (user, self.project(project).join(user)),
             ("shared", self.project(project).join("shared")),
             ("global", global),
         ] {
@@ -309,4 +313,91 @@ fn force_moves_the_links_and_keeps_searchable() {
     f.assert_linked_to("two");
     assert_eq!(f.mapping(), "two");
     assert_eq!(read(&indexed), "indexed\n");
+}
+
+/// A note in each folder of a project, and the text each must still hold later.
+fn write_notes(f: &Fixture, project: &str, user: &str) -> Vec<(PathBuf, String)> {
+    let notes: Vec<_> = [user, "shared"]
+        .map(|folder| {
+            let note = f.project(project).join(folder).join("plan.md");
+            (note, format!("{project} {folder}\n"))
+        })
+        .into();
+    for (note, body) in &notes {
+        write(note, body);
+    }
+    notes
+}
+
+fn assert_notes(notes: &[(PathBuf, String)]) {
+    for (note, body) in notes {
+        assert_eq!(&read(note), body, "{}", note.display());
+    }
+}
+
+#[test]
+fn links_for_an_old_user_and_project_are_removed_and_other_links_stay() {
+    let f = fixture();
+    f.init_ok("one", &[]);
+    let mut notes = write_notes(&f, "one", "sam");
+    notes.extend(write_notes(&f, "two", "alex"));
+    #[cfg(unix)]
+    for (name, target) in [
+        ("docs", f.profile.join("docs")),
+        ("mine", f.project("one").join("shared")),
+    ] {
+        std::fs::create_dir_all(&target).unwrap();
+        std::os::unix::fs::symlink(&target, f.thoughts(name)).unwrap();
+    }
+    let config = read(&f.config).replace("\"user\": \"sam\"", "\"user\": \"alex\"");
+    std::fs::write(&f.config, config).unwrap();
+
+    f.init_ok("two", &["--force"]);
+
+    f.assert_user_linked_to("alex", "two");
+    assert!(
+        f.thoughts("sam").symlink_metadata().is_err(),
+        "the old user's link is still there"
+    );
+    #[cfg(unix)]
+    for name in ["docs", "mine"] {
+        assert!(f.thoughts(name).is_symlink(), "{name} was removed");
+    }
+    assert_notes(&notes);
+}
+
+#[test]
+fn search_copies_go_when_the_project_changes_and_stay_when_it_does_not() {
+    let f = fixture();
+    f.init_ok("one", &[]);
+    let mut notes = write_notes(&f, "one", "sam");
+    notes.extend(write_notes(&f, "two", "sam"));
+    let config = f.config.to_str().unwrap();
+    let out = run_in(
+        &f.profile,
+        &f.code,
+        &["thoughts", "sync", "--config-file", config],
+    );
+    assert!(out.status.success(), "{}", stderr(&out));
+    let copy = f.thoughts("searchable").join("shared").join("plan.md");
+    assert_eq!(read(&copy), "one shared\n");
+
+    unlink(&f.thoughts("global"));
+    f.init_ok("one", &[]);
+    assert_eq!(read(&copy), "one shared\n");
+
+    let warned = |out: &Output| String::from_utf8_lossy(&out.stdout).contains("old notes");
+    let out = f.init("two", &["--force"]);
+
+    f.assert_linked_to("two");
+    assert!(!copy.exists(), "the old project's note is still searchable");
+    assert!(!warned(&out), "warned with nothing left behind");
+    assert_notes(&notes);
+
+    // The only copy of its content, so it has to stay.
+    write(&copy, "only copy\n");
+    let out = f.init("one", &["--force"]);
+    f.assert_linked_to("one");
+    assert_eq!(read(&copy), "only copy\n");
+    assert!(warned(&out), "kept a file without saying so");
 }
