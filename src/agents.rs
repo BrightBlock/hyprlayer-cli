@@ -1338,7 +1338,23 @@ fn is_same_plain_file(path: &Path, other: &Path) -> bool {
         fs::symlink_metadata(path)
             .is_ok_and(|metadata| metadata.is_file() && !metadata_is_link(&metadata))
     };
-    plain(path) && plain(other) && same_file::is_same_file(path, other).unwrap_or(false)
+    plain(path) && plain(other) && is_same_file(path, other).unwrap_or(false)
+}
+
+#[cfg(not(windows))]
+fn is_same_file(path: &Path, other: &Path) -> std::io::Result<bool> {
+    same_file::is_same_file(path, other)
+}
+
+/// Asks for no access, so a file another program has locked still opens.
+#[cfg(windows)]
+fn is_same_file(path: &Path, other: &Path) -> std::io::Result<bool> {
+    use std::os::windows::fs::OpenOptionsExt;
+    let open = |path: &Path| {
+        let file = OpenOptions::new().access_mode(0).open(path)?;
+        same_file::Handle::from_file(file)
+    };
+    Ok(open(path)? == open(other)?)
 }
 
 /// Ours only under the store's name for it, in any version or crash leftover.
