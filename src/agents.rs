@@ -1868,6 +1868,8 @@ struct FarmPlan {
     preserved: Vec<String>,
     /// Paths left alone because they aren't ours, kept ones included.
     conflicts: Vec<(PathBuf, ConflictKind)>,
+    /// The conflicts that couldn't be read, and why.
+    unreadable: Vec<(PathBuf, anyhow::Error)>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
@@ -1929,6 +1931,7 @@ fn plan_link_farm(
             changes: Vec::new(),
             preserved: Vec::new(),
             conflicts: Vec::new(),
+            unreadable: Vec::new(),
         });
     }
     let active = match fs::symlink_metadata(dest) {
@@ -1944,6 +1947,7 @@ fn plan_link_farm(
                 changes: Vec::new(),
                 preserved: vec![logical_prefix.to_string()],
                 conflicts: vec![(dest.to_path_buf(), conflict_kind(&metadata))],
+                unreadable: Vec::new(),
             });
         }
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => true,
@@ -1955,6 +1959,7 @@ fn plan_link_farm(
     let mut changes = Vec::new();
     let mut preserved = Vec::new();
     let mut conflicts = Vec::new();
+    let mut unreadable = Vec::new();
     for (name, (target, preflight_target, kind)) in &desired {
         let link = dest.join(name);
         let logical = Path::new(logical_prefix).join(name);
@@ -1988,7 +1993,11 @@ fn plan_link_farm(
                 }
             }
             Ok(metadata) => {
-                if legacy_entry_is_owned(&link, &logical, known)? {
+                let owned = legacy_entry_is_owned(&link, &logical, known).unwrap_or_else(|error| {
+                    unreadable.push((link.clone(), error));
+                    false
+                });
+                if owned {
                     changes.push(FarmChange::Link {
                         live: link,
                         target: target.clone(),
@@ -2045,7 +2054,21 @@ fn plan_link_farm(
         changes,
         preserved,
         conflicts,
+        unreadable,
     })
+}
+
+/// Only status and resolve may work around an entry that can't be read.
+fn refuse_unreadable<'a>(plans: impl IntoIterator<Item = &'a FarmPlan>) -> Result<()> {
+    let first = plans.into_iter().find_map(|plan| plan.unreadable.first());
+    if let Some((path, error)) = first {
+        anyhow::bail!(
+            "Nothing was changed, because Hyprlayer can't tell whether {} is yours: {error:#}. \
+             Make it readable, or settle it with 'hyprlayer ai resolve'",
+            path.display()
+        );
+    }
+    Ok(())
 }
 
 fn allocate_preflight_path(parent: &Path) -> Result<PathBuf> {
@@ -2602,6 +2625,13 @@ fn install_claude_bundle_set_with_failure(
         prepared.staged.is_some(),
         kept,
     )?;
+    refuse_unreadable([
+        &claude_skills,
+        &claude_agents,
+        &codex_agents,
+        &codex_skills,
+        &codex_native_skills,
+    ])?;
     let root_files = plan_claude_root_files(
         &prepared.claude_layout,
         claude_dest,
@@ -3014,9 +3044,9 @@ fn effective_kept(listed: &[String]) -> BTreeSet<PathBuf> {
         .iter()
         .map(PathBuf::from)
         .filter(|path| match fs::symlink_metadata(path) {
-            // A link folder they replaced with a real one is ours to fill again.
-            Ok(metadata) if roots.contains(path) && !metadata_is_link(&metadata) => {
-                !metadata.is_dir()
+            // A link folder is ours to fill again only once it is a real one.
+            Ok(metadata) if roots.contains(path) => {
+                metadata_is_link(&metadata) || !metadata.is_dir()
             }
             Ok(_) => !link_targets_store(path, &store_root),
             Err(error) => error.kind() != std::io::ErrorKind::NotFound,
@@ -3103,6 +3133,7 @@ pub(crate) fn repair_bundle_set_links(
         return Ok(None);
     };
     let plans = bundle.plans(kept)?;
+    refuse_unreadable(&plans)?;
     let mut transaction = ActivationTransaction::default();
     let applied = bundle
         .save_dropped_edits(&plans, &mut transaction)

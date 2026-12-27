@@ -91,7 +91,9 @@ stored target, so it still counts as linked.
 ## Conflicts
 
 A file, folder or link of yours at a name Hyprlayer ships is listed in
-`conflicts`. So is a whole link folder that is itself a link. You choose:
+`conflicts`. So is a whole link folder that is itself a link, and an entry that
+can't be read, since Hyprlayer can't tell whose it is. A reinstall or upgrade
+stops at an unreadable entry until you make it readable or settle it. You choose:
 
 ```bash
 hyprlayer ai resolve --replace <path> --keep <path> [--no-backup] [--json]
