@@ -113,6 +113,17 @@ impl Repo {
         self.git_in(&self.code, args)
     }
 
+    /// Paths go in as their own arguments, because the temp folder's may hold a space.
+    fn clone_to(&self, option: &str, from: &str, to: &Path) {
+        let out = self
+            .command("git", &self.home)
+            .args(["clone", "--quiet", option, from])
+            .arg(to)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{}", stderr(&out));
+    }
+
     fn guard(&self) -> Command {
         let mut command = self.command(std::env::current_exe().unwrap(), &self.home);
         command
@@ -390,6 +401,11 @@ fn an_ignore_rule_that_brings_thoughts_back_is_refused() {
     write(&r.code.join(".gitignore"), "*\n!*/\n");
     let message = r.refusal();
     assert!(message.contains(".gitignore:2:!*/"), "{message}");
+    write(
+        &r.code.join(".gitignore"),
+        "*\n!thoughts/\n!shared/\n!*.md\n",
+    );
+    assert!(r.refusal().contains(".gitignore:2:!thoughts/"));
     assert!(!r.inside(".git").exists());
     r.assert_notes(&r.code, "the refusal");
 }
@@ -504,7 +520,7 @@ fn a_shallow_clone_is_never_recorded_as_clean() {
     r.git("commit --quiet -m removed");
     r.git("commit --quiet --allow-empty -m later");
     let url = format!("file://{}", r.code.display());
-    r.git_in(&r.home, &format!("clone --quiet --depth 1 {url} shallow"));
+    r.clone_to("--depth=1", &url, &r.home.join("shallow"));
 
     let shallow = Repo {
         code: r.home.join("shallow"),
@@ -630,11 +646,8 @@ fn a_partial_clone_is_refused_without_downloading_what_is_missing() {
     // Without trees the history can't be read; without blobs it still can.
     for (filter, refused) in [("tree:0", true), ("blob:none", false)] {
         let name = filter.replace(':', "-");
-        r.git_in(
-            &r.home,
-            &format!("clone --quiet --filter={filter} {url} {name}"),
-        );
         let clone = r.home.join(&name);
+        r.clone_to(&format!("--filter={filter}"), &url, &clone);
         r.add_notes(&clone);
         let before = missing(&clone);
         assert!(before > 0, "{filter} left nothing out");
@@ -889,10 +902,7 @@ fn a_bare_repository_is_walked_past_and_an_unreadable_one_is_refused() {
     let outer = r.other_repo(&r.home.join("outer"));
     let project = |dir: &Path| {
         std::fs::create_dir_all(dir).unwrap();
-        r.git_in(
-            &r.home,
-            &format!("clone --quiet --bare code {}", dir.join(".bare").display()),
-        );
+        r.clone_to("--bare", "code", &dir.join(".bare"));
         write(&dir.join(".git"), "gitdir: ./.bare\n");
         r.worktree(dir, &dir.join("wt"))
     };
@@ -954,4 +964,221 @@ fn a_symlinked_path_or_a_ceiling_does_not_hide_the_checkout_around() {
         .output()
         .unwrap();
     assert!(stderr(&out).contains(ENCLOSED), "{}", stderr(&out));
+}
+
+const RULE_ADVICE: &str = "Remove that rule, put the worktree outside that folder, or turn on Developer Mode (Settings > System > For developers). Then run `hyprlayer thoughts init` again.";
+
+fn rule_warning(top: &Path) -> String {
+    format!(
+        "An ignore rule in {} brings this worktree's notes back. Once the worktree is removed, Git there can delete them. {RULE_ADVICE}",
+        top.canonicalize().unwrap().display()
+    )
+}
+
+/// Whether `sync` and `status` blame a rule, checked against what Git really deletes.
+fn assert_warned_if_lost(r: &Repo, outer: &Path, worktree: &Path, lost: bool, rules: &str) {
+    let warning = r.guard_at(worktree, true).expect("no warning");
+    let looked = r.problems_at(worktree);
+    for text in [&warning, &looked] {
+        assert_eq!(text.contains(&rule_warning(outer)), lost, "{rules}: {text}");
+        assert_eq!(text.contains(ENCLOSED), !lost, "{rules}: {text}");
+        assert!(!text.contains("missing"), "{rules}: {text}");
+    }
+    r.remove_leaving_notes(&r.code, worktree);
+    r.add_and_reset(outer);
+    assert_eq!(r.has_notes(worktree), !lost, "{rules}: Git disagrees");
+}
+
+#[test]
+fn a_rule_around_a_worktree_that_brings_its_notes_back_is_named() {
+    if git_is_too_old("a_rule_around_a_worktree_that_brings_its_notes_back_is_named") {
+        return;
+    }
+    for (rules, lost) in [
+        ("!thoughts/\n", true),
+        ("!/sub/w/thoughts/\n", true),
+        ("*\n!*/\n!*.md\n", true),
+        ("*\n!sub/\n!w/\n!thoughts/\n!shared/\n!*.md\n", true),
+        ("*.log\n", false),
+        ("!*.md\n", false),
+        ("!thoughts/**\n", false),
+        ("thoughts/\n", false),
+    ] {
+        for different in [false, true] {
+            let r = repo();
+            let outer = if different {
+                r.other_repo(&r.home.join("outer"))
+            } else {
+                r.code.clone()
+            };
+            let worktree = r.worktree(&r.code, &outer.join("sub").join("w"));
+            write(&outer.join(".gitignore"), rules);
+            assert_warned_if_lost(&r, &outer, &worktree, lost, rules);
+        }
+    }
+
+    // A folder in between can hold the rule, and odd names must still be asked about.
+    for (rules, lost) in [("!thoughts/\n", true), ("*.log\n", false)] {
+        let r = repo();
+        // Git would read a leading `:(top)` as an instruction; Windows doesn't allow `:` in a name.
+        let between = r.code.join(if cfg!(windows) {
+            "in side"
+        } else {
+            ":(top)in side"
+        });
+        let worktree = r.worktree(&r.code, &between.join("[b]"));
+        write(&between.join(".gitignore"), rules);
+        assert_warned_if_lost(&r, &r.code, &worktree, lost, "a rule in between");
+    }
+
+    // The worktree's own file counts while it's there, and is gone once it's removed.
+    let r = repo();
+    let worktree = r.worktree(&r.code, &r.code.join("inner").join("b"));
+    write(&r.code.join(".gitignore"), "!thoughts/\n");
+    write(&worktree.join(".gitignore"), "/thoughts/\n");
+    assert_warned_if_lost(&r, &r.code, &worktree, true, "hidden by the worktree");
+}
+
+#[test]
+fn a_rule_the_worktree_shares_and_a_rule_further_out_are_both_named() {
+    if git_is_too_old("a_rule_the_worktree_shares_and_a_rule_further_out_are_both_named") {
+        return;
+    }
+    let r = repo();
+    write(&r.code.join(".gitignore"), "!thoughts/\n");
+    r.git("add .gitignore");
+    r.git("commit --quiet -m rules");
+    let worktree = r.worktree(&r.code, &r.code.join("inner").join("b"));
+    let warning = r.guard_at(&worktree, true).expect("no warning");
+    assert!(warning.contains(".gitignore:1:!thoughts/"), "{warning}");
+    assert!(warning.contains(&rule_warning(&r.code)), "{warning}");
+
+    // Only the outermost checkout has the rule here.
+    let r = repo();
+    let middle = r.worktree(&r.code, &r.code.join("a"));
+    let inner = r.worktree(&r.code, &middle.join("b"));
+    write(&r.code.join(".gitignore"), "!thoughts/\n");
+    let warning = r.guard_at(&inner, true).expect("no warning");
+    assert!(warning.contains(&rule_warning(&r.code)), "{warning}");
+}
+
+#[test]
+fn missing_lines_are_not_blamed_on_a_rule() {
+    if git_is_too_old("missing_lines_are_not_blamed_on_a_rule") {
+        return;
+    }
+    let r = repo();
+    let worktree = r.worktree(&r.code, &r.code.join("inner").join("b"));
+    write(&r.code.join(".gitignore"), "!thoughts/\n");
+    let looked = r.problems_at(&worktree);
+    assert!(looked.contains("missing"), "{looked}");
+    assert!(looked.contains(ENCLOSED), "{looked}");
+    assert!(!looked.contains("ignore rule"), "{looked}");
+}
+
+#[cfg(unix)]
+#[test]
+fn rules_that_cannot_be_read_are_not_taken_for_safe_or_blamed() {
+    use std::os::unix::fs::PermissionsExt;
+    if git_is_too_old("rules_that_cannot_be_read_are_not_taken_for_safe_or_blamed") {
+        return;
+    }
+    let r = repo();
+    let worktree = r.worktree(&r.code, &r.code.join("inner").join("b"));
+    let rules = r.code.join(".gitignore");
+    write(&rules, "*.log\n");
+    std::fs::set_permissions(&rules, PermissionsExt::from_mode(0o000)).unwrap();
+    if std::fs::read(&rules).is_ok() {
+        return; // Root reads everything.
+    }
+    let warning = r.guard_at(&worktree, true).expect("no warning");
+    assert!(warning.contains("Couldn't check"), "{warning}");
+    assert!(warning.contains("Put the worktree outside that folder, or turn on Developer Mode"));
+    assert!(!warning.contains("An ignore rule in"), "{warning}");
+}
+
+#[test]
+fn no_early_refusal_stops_the_lines_around_a_worktree() {
+    if git_is_too_old("no_early_refusal_stops_the_lines_around_a_worktree") {
+        return;
+    }
+    type Setup = fn(&Repo, &Path);
+    let cases: [(&str, Setup); 4] = [
+        ("already tracks", |r, worktree| {
+            r.git_in(worktree, "add --force thoughts/shared");
+        }),
+        ("history here holds", |r, _| {
+            r.branch_with("side", "thoughts/x.md")
+        }),
+        ("An ignore rule in this repository", |_, worktree| {
+            write(&worktree.join(".gitignore"), "!thoughts/\n");
+        }),
+        ("repository of its own", |r, worktree| {
+            r.git_in(&worktree.join("thoughts"), "init --quiet");
+            r.git_in(&worktree.join("thoughts"), "add shared");
+        }),
+    ];
+    for (reason, setup) in cases {
+        let r = repo();
+        let worktree = r.worktree(&r.code, &r.home.join("w"));
+        setup(&r, &worktree);
+        let outer = r.other_repo(&r.home.join("outer"));
+        r.git("worktree move ../w ../outer/w");
+        let worktree = outer.join("w");
+        let exclude = outer.join(".git").join("info").join("exclude");
+
+        let before = snapshot(&r.home);
+        r.guard_at(&worktree, false).expect("a new one was allowed");
+        assert_eq!(
+            snapshot(&r.home),
+            before,
+            "{reason}: a new one wrote something"
+        );
+
+        let warning = r.guard_at(&worktree, true).expect("no warning");
+        assert!(warning.contains(reason), "{reason}: {warning}");
+        assert!(warning.contains(ENCLOSED), "{reason}: {warning}");
+        assert_eq!(lines_for(&exclude, "/w/thoughts/").len(), 1, "{reason}");
+        r.remove_leaving_notes(&r.code, &worktree);
+        r.add_and_reset(&outer);
+        assert!(r.has_notes(&worktree), "{reason}");
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn an_old_git_does_not_stop_the_lines_around_a_worktree() {
+    use std::os::unix::fs::PermissionsExt;
+    let r = repo();
+    let worktree = r.worktree(&r.code, &r.code.join("inner").join("b"));
+    let real = r.command("which", &r.home).arg("git").output().unwrap();
+    let real = String::from_utf8(real.stdout).unwrap();
+    let old = r.home.join("bin").join("git");
+    write(
+        &old,
+        &format!(
+            "#!/bin/sh\n[ \"$1\" = --version ] && echo 'git version 2.53.0' && exit\nexec '{}' \"$@\"\n",
+            real.trim()
+        ),
+    );
+    std::fs::set_permissions(&old, PermissionsExt::from_mode(0o755)).unwrap();
+    let path = format!(
+        "{}:{}",
+        old.parent().unwrap().display(),
+        std::env::var("PATH").unwrap()
+    );
+    let run = |existing: bool| {
+        let mut command = r.guard();
+        command.env("GUARD_TEST_REPO", &worktree).env("PATH", &path);
+        if existing {
+            command.env("GUARD_TEST_EXISTING", "1");
+        }
+        let out = command.output().unwrap();
+        assert!(!out.status.success());
+        stderr(&out)
+    };
+    assert!(run(false).contains("Update Git"));
+    assert!(lines_for(&r.exclude(), "/inner/b/thoughts/").is_empty());
+    assert!(run(true).contains("Update Git"));
+    assert_eq!(lines_for(&r.exclude(), "/inner/b/thoughts/").len(), 1);
 }

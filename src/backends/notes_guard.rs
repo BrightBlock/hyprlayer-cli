@@ -73,6 +73,31 @@ pub enum Junctions {
 
 /// Puts both guards in place, or says why junctions aren't safe in this checkout.
 pub fn protect(code_repo: &Path, notes_root: Option<&Path>, junctions: Junctions) -> Result<()> {
+    let around = CheckoutsAround::of(code_repo);
+    if junctions == Junctions::New {
+        return guard_checkout(code_repo, notes_root, || {
+            refuse_old_git(code_repo)?;
+            around.refuse()
+        });
+    }
+    // Lines first: they only protect, so nothing that stops the guards may stop them.
+    let lines = around.exclude_notes();
+    let guards = guard_checkout(code_repo, notes_root, || Ok(()));
+    let problems: Vec<_> = [guards, lines, around.warn()]
+        .into_iter()
+        .filter_map(|result| result.err().map(|error| format!("{error:#}")))
+        .collect();
+    if problems.is_empty() {
+        return Ok(());
+    }
+    bail!(problems.join("\n"))
+}
+
+fn guard_checkout(
+    code_repo: &Path,
+    notes_root: Option<&Path>,
+    before_writing: impl FnOnce() -> Result<()>,
+) -> Result<()> {
     let thoughts_dir = code_repo.join("thoughts");
     if !is_real_dir(&thoughts_dir)? {
         bail!(
@@ -92,17 +117,11 @@ pub fn protect(code_repo: &Path, notes_root: Option<&Path>, junctions: Junctions
             thoughts_dir.display()
         );
     }
-    let around = CheckoutsAround::of(code_repo);
-    if junctions == Junctions::New {
-        refuse_old_git(code_repo)?;
-        around.refuse()?;
-    }
+    before_writing()?;
     // Put back first, so a later refusal doesn't leave a guarded checkout weaker.
     if state == Guard::Ready {
         hold_index_lock(&thoughts_dir)?;
         keep_searchable(&thoughts_dir);
-        // Tried here too, because a refusal below would skip it; the last try reports a failure.
-        let _ = around.exclude_notes();
     }
     refuse_old_git(code_repo)?;
     refuse_tracked_thoughts(code_repo, Record::Update)?;
@@ -114,16 +133,23 @@ pub fn protect(code_repo: &Path, notes_root: Option<&Path>, junctions: Junctions
         hold_index_lock(&thoughts_dir)?;
         keep_searchable(&thoughts_dir);
     }
-    around.exclude_notes()?;
-    around.refuse()
+    Ok(())
 }
 
 /// The checkouts whose Git would reach a linked worktree's notes once the worktree is removed.
 #[derive(Default)]
 struct CheckoutsAround {
-    /// Each checkout's exclude file, and the line for these notes as seen from its top folder.
-    excludes: Vec<(PathBuf, String)>,
+    checkouts: Vec<CheckoutAround>,
     unread: Option<anyhow::Error>,
+}
+
+struct CheckoutAround {
+    top: PathBuf,
+    /// The way from `top` to the worktree.
+    inside: PathBuf,
+    exclude: PathBuf,
+    /// Names these notes in `exclude`.
+    line: String,
 }
 
 impl CheckoutsAround {
@@ -155,7 +181,12 @@ impl CheckoutsAround {
             };
             let inside = worktree.strip_prefix(top)?;
             let exclude = common_git_dir(top)?.join("info").join("exclude");
-            self.excludes.push((exclude, exclude_line_for(inside)?));
+            self.checkouts.push(CheckoutAround {
+                top: top.to_path_buf(),
+                inside: inside.to_path_buf(),
+                exclude,
+                line: exclude_line_for(inside)?,
+            });
             if !is_linked_worktree(top)? {
                 return Ok(());
             }
@@ -167,22 +198,56 @@ impl CheckoutsAround {
     /// Lowers the risk for junctions that are staying; `refuse` still applies to them.
     fn exclude_notes(&self) -> Result<()> {
         let mut result = Ok(());
-        for (exclude, line) in &self.excludes {
-            let added = add_exclude_line(exclude, line);
+        for around in &self.checkouts {
+            let added = add_exclude_line(&around.exclude, &around.line);
             result = result.and(added);
         }
         result
     }
 
     fn notes_excluded(&self) -> bool {
-        self.excludes.iter().all(|(exclude, line)| {
-            fs::read(exclude).is_ok_and(|text| has_exclude_line(&text, line))
+        self.checkouts.iter().all(|around| {
+            fs::read(&around.exclude).is_ok_and(|text| has_exclude_line(&text, &around.line))
         })
+    }
+
+    /// What to say about junctions that are staying; the wording is shared with the desktop app.
+    fn warn(&self) -> Result<()> {
+        // Without the lines no rule is to blame yet.
+        if !self.notes_excluded() {
+            return self.refuse();
+        }
+        let mut brought_back = Vec::new();
+        let mut unchecked = None;
+        for around in &self.checkouts {
+            let top = without_verbatim_prefix(&around.top).display().to_string();
+            match around.ignores_notes_once_removed() {
+                Ok(true) => {}
+                Ok(false) => brought_back.push(top),
+                Err(error) => unchecked = Some((top, error)),
+            }
+        }
+        if !brought_back.is_empty() {
+            bail!(
+                "An ignore rule in {} brings this worktree's notes back. Once the worktree is \
+                 removed, Git there can delete them. Remove that rule, put the worktree outside \
+                 that folder, or {TURN_ON_SYMLINKS}",
+                brought_back.join(" and ")
+            );
+        }
+        if let Some((top, error)) = unchecked {
+            bail!(
+                "Couldn't check whether Git in {top} ignores this worktree's notes ({error:#}). \
+                 Once the worktree is removed, Git there could delete them. Put the worktree \
+                 outside that folder, or {TURN_ON_SYMLINKS}"
+            );
+        }
+        self.refuse()
     }
 
     /// The wording is shared with the desktop app.
     fn refuse(&self) -> Result<()> {
-        if !self.excludes.is_empty() {
+        if !self.checkouts.is_empty() {
             bail!(
                 "This worktree is inside another Git checkout. Once it is removed, Git there can \
                  delete your notes. Put the worktree outside that folder, or {TURN_ON_SYMLINKS}"
@@ -196,6 +261,53 @@ impl CheckoutsAround {
         }
         Ok(())
     }
+}
+
+impl CheckoutAround {
+    /// Asked in an empty copy, because the worktree's own `.gitignore` counts only until removal.
+    fn ignores_notes_once_removed(&self) -> Result<bool> {
+        let git_dir = path_from(run(checking_git(&self.top).args([
+            "rev-parse",
+            "--path-format=absolute",
+            "--git-dir",
+        ]))?)?;
+        let copy = tempfile::tempdir().context("Couldn't make a temporary folder")?;
+        let (mut from, mut to) = (self.top.clone(), copy.path().to_path_buf());
+        for part in self.inside.components() {
+            copy_ignore_rules(&from, &to)?;
+            from.push(part);
+            to.push(part);
+            fs::create_dir(&to)?;
+        }
+        fs::create_dir(to.join("thoughts"))?;
+
+        // The folder settles it: Git never looks for files to add inside an ignored one.
+        let output = checking_git(copy.path())
+            .arg("--git-dir")
+            .arg(git_dir)
+            .args(["--work-tree=.", "check-ignore", "-q", "--no-index", "--"])
+            // `./`, because Git reads a leading `:` as pathspec magic.
+            .arg(Path::new(".").join(&self.inside).join("thoughts"))
+            .output()
+            .context("Failed to run git")?;
+        match output.status.code() {
+            Some(0) => Ok(true),
+            Some(1) => Ok(false),
+            _ => bail!("{}", String::from_utf8_lossy(&output.stderr).trim()),
+        }
+    }
+}
+
+fn copy_ignore_rules(from: &Path, to: &Path) -> Result<()> {
+    let rules = from.join(".gitignore");
+    let copied = match fs::symlink_metadata(&rules) {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+        // Git doesn't follow a linked `.gitignore` either.
+        Ok(metadata) if !metadata.is_file() => return Ok(()),
+        Err(error) => Err(error),
+        Ok(_) => fs::read(&rules).and_then(|text| fs::write(to.join(".gitignore"), text)),
+    };
+    copied.with_context(|| format!("Couldn't read {}", rules.display()))
 }
 
 enum Repository {
@@ -283,7 +395,7 @@ pub fn problems(code_repo: &Path) -> Vec<String> {
     if let Err(error) = risks {
         found.push(format!("{error:#}"));
     }
-    if let Err(error) = around.refuse() {
+    if let Err(error) = around.warn() {
         found.push(format!("{error:#}"));
     }
     found
@@ -637,8 +749,9 @@ fn append_exclude_line(exclude: &Path, line: &str) -> io::Result<()> {
 
 fn refuse_reincluded_thoughts(code_repo: &Path) -> Result<()> {
     let check = |flag: &str| {
+        // No slash at the end: that would ask about something inside the folder instead.
         checking_git(code_repo)
-            .args(["check-ignore", flag, "--no-index", "--", "thoughts/"])
+            .args(["check-ignore", flag, "--no-index", "--", "thoughts"])
             .output()
             .context("Failed to run git")
     };
