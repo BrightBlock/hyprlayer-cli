@@ -159,7 +159,10 @@ pub fn init(args: InitArgs) -> Result<()> {
             .and_then(|k| k.name)
             .filter(|name| repos_path.join(name).is_dir())
             .or(directory);
-        select_or_create_directory(&repos_path, &current_repo, directory)?
+        let name = select_or_create_directory(&repos_path, &current_repo, directory)?;
+        let user = &hyprlayer_config.thoughts_mut().user;
+        refuse_missing_notes(&resolved.backend, &content_root, &name, user)?;
+        name
     } else {
         let default_name = get_repo_name_from_path(&current_repo);
         let chosen = match directory {
@@ -353,6 +356,8 @@ fn init_non_interactive(
     if backend_kind.uses_filesystem() {
         let content_root = resolve_content_root(&resolved.backend, &current_repo, force)?;
         ensure_content_root(&content_root)?;
+        let user = &hyprlayer_config.thoughts_mut().user;
+        refuse_missing_notes(&resolved.backend, &content_root, &mapped_name, user)?;
 
         let repos_dir = resolved.backend.filesystem_repos_dir().unwrap_or("repos");
         let repos_path = content_root.join(repos_dir);
@@ -855,7 +860,9 @@ fn swap_or_protect_junctions(
     if let Some(root) = &notes_root {
         common::swap_junctions_for_symlinks(current_repo, root);
     }
-    common::protect_existing_junctions(current_repo, notes_root.as_deref());
+    if let Some(warning) = common::protect_existing_junctions(current_repo, notes_root.as_deref()) {
+        eprintln!("{warning}");
+    }
 }
 
 fn print_already_configured() {
@@ -1003,6 +1010,28 @@ fn resolve_content_root(
         return Err(common::foreign_thoughts_error(&thoughts_dir));
     }
     Ok(root)
+}
+
+/// Empty folders in place of missing notes would make `sync` take them for deleted ones.
+fn refuse_missing_notes(
+    backend: &BackendConfig,
+    content_root: &Path,
+    project: &str,
+    user: &str,
+) -> Result<()> {
+    let BackendConfig::Git(git) = backend else {
+        return Ok(());
+    };
+    if !GitRepo::is_repo(content_root) {
+        return Ok(());
+    }
+    let project = Path::new(&git.repos_dir).join(project);
+    let folders = [
+        project.join(user),
+        project.join("shared"),
+        PathBuf::from(&git.global_dir),
+    ];
+    GitRepo::open(content_root)?.refuse_missing_folders(&folders)
 }
 
 fn ensure_content_root(content_root: &Path) -> Result<()> {

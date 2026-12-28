@@ -47,7 +47,7 @@ pub fn uninit(args: UninitArgs) -> Result<()> {
             .filter_map(NotesRoot::of)
             .collect();
         let user = thoughts.map(|t| t.user.as_str());
-        let left = common::remove_thoughts(&thoughts_dir, &roots, user)?;
+        let left = common::remove_thoughts(&thoughts_dir, roots, user)?;
         if !left.kept.is_empty() {
             println!(
                 "Kept these, because Hyprlayer can't tell that it made them:\n{}",

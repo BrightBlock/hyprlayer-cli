@@ -307,3 +307,275 @@ fn a_note_merged_by_the_pull_is_searchable_after_the_next_sync() {
     let copy = std::fs::read_to_string(copy).unwrap();
     assert_eq!(copy.replace('\r', ""), body("theirs", "ours"));
 }
+
+/// Notes of two projects, committed and pushed, with the code repo linked to the first.
+fn two_projects() -> Fixture {
+    let f = fixture();
+    let config = f.config.to_str().unwrap();
+    let args = "thoughts init --yes --force --directory myproj --config-file";
+    let args: Vec<_> = args.split(' ').chain([config]).collect();
+    let out = run_in(&f.profile, &f.code, &args);
+    assert!(out.status.success(), "{}", stderr(&out));
+    for project in ["myproj", "otherproj"] {
+        let shared = f.thoughts.join("repos").join(project).join("shared");
+        std::fs::create_dir_all(&shared).unwrap();
+        for name in ["a.md", "b.md"] {
+            std::fs::write(shared.join(name), format!("{project} {name}\n")).unwrap();
+        }
+    }
+    let out = f.sync();
+    assert!(out.status.success(), "{}", stderr(&out));
+    f
+}
+
+/// The desktop app may cut the message after its first sentence.
+fn assert_stop_is_clear(message: &str, folder: &str) {
+    let first = message.split(". ").next().unwrap();
+    assert!(first.starts_with("Error: "), "{message}");
+    assert!(first.contains(folder), "{folder}: {message}");
+    assert!(first.contains("nothing was committed"), "{message}");
+}
+
+fn tracked(f: &Fixture, dir: &Path) -> String {
+    let args = ["ls-tree", "-r", "--name-only", "main"];
+    git(&f.profile, dir, &args)
+}
+
+#[cfg(unix)]
+#[test]
+fn notes_that_cannot_be_read_are_never_committed_as_deleted() {
+    use std::os::unix::fs::PermissionsExt;
+    let mut lost = Vec::new();
+    for (closed, mode) in [
+        ("repos/myproj", 0o000),
+        ("repos/otherproj", 0o000),
+        ("repos/otherproj/shared", 0o000),
+        // Can be entered but not listed, so asking for one note by name still works.
+        ("repos/otherproj/shared", 0o311),
+        ("repos", 0o000),
+    ] {
+        let f = two_projects();
+        f.note("new.md", "new\n");
+        let folder = f.thoughts.join(closed);
+        let chmod =
+            |mode| std::fs::set_permissions(&folder, PermissionsExt::from_mode(mode)).unwrap();
+        let head = f.head(&f.thoughts);
+        let index = std::fs::read(f.thoughts.join(".git").join("index")).unwrap();
+
+        chmod(mode);
+        let readable = std::fs::read_dir(&folder).is_ok();
+        let out = f.sync();
+        chmod(0o755);
+        if readable {
+            return; // Root reads everything.
+        }
+
+        if out.status.success() || f.head(&f.remote) != head {
+            lost.push(format!("{closed} {mode:o}"));
+            continue;
+        }
+        assert_stop_is_clear(&stderr(&out), closed);
+        assert_eq!(f.head(&f.thoughts), head, "{closed}");
+        assert_eq!(f.head(&f.remote), head, "{closed}");
+        assert_eq!(
+            std::fs::read(f.thoughts.join(".git").join("index")).unwrap(),
+            index,
+            "{closed}"
+        );
+
+        let out = f.sync();
+        assert!(out.status.success(), "{}", stderr(&out));
+        assert_eq!(tracked(&f, &f.remote).matches("proj/shared").count(), 4);
+    }
+    assert!(lost.is_empty(), "committed as deleted: {lost:?}");
+}
+
+#[test]
+fn notes_that_were_really_deleted_moved_or_replaced_still_sync() {
+    let f = two_projects();
+    let shared = f.thoughts.join("repos/myproj/shared");
+    std::fs::rename(f.thoughts.join("repos/otherproj"), f.profile.join("aside")).unwrap();
+    std::fs::rename(shared.join("a.md"), shared.join("A.md")).unwrap();
+    // A note can become a folder, too.
+    std::fs::rename(shared.join("b.md"), f.profile.join("b.md")).unwrap();
+    std::fs::create_dir(shared.join("b.md")).unwrap();
+    std::fs::write(shared.join("b.md").join("part.md"), "part\n").unwrap();
+
+    let out = f.sync();
+
+    assert!(out.status.success(), "{}", stderr(&out));
+    let names = tracked(&f, &f.remote);
+    assert!(!names.contains("otherproj"), "{names}");
+    assert!(names.contains("b.md/part.md"), "{names}");
+    assert!(names.to_lowercase().contains("shared/a.md"), "{names}");
+}
+
+/// Git would keep only the link, and everyone else would lose the notes behind it.
+#[cfg(unix)]
+#[test]
+fn a_folder_of_notes_that_became_a_link_stops_the_sync_and_one_note_does_not() {
+    let f = two_projects();
+    let note = f.thoughts.join("repos/myproj/shared/a.md");
+    std::fs::rename(&note, f.profile.join("a.md")).unwrap();
+    std::os::unix::fs::symlink(f.profile.join("a.md"), &note).unwrap();
+    let out = f.sync();
+    assert!(out.status.success(), "{}", stderr(&out));
+
+    for folder in ["repos/otherproj/shared", "repos"] {
+        let head = f.head(&f.remote);
+        let moved = f.thoughts.join(folder);
+        let aside = f.profile.join("aside");
+        std::fs::rename(&moved, &aside).unwrap();
+        std::os::unix::fs::symlink(&aside, &moved).unwrap();
+
+        let out = f.sync();
+
+        assert!(!out.status.success(), "{folder}: sync went on");
+        assert_stop_is_clear(&stderr(&out), folder);
+        assert_eq!(f.head(&f.remote), head);
+        std::fs::remove_file(&moved).unwrap();
+        std::fs::rename(&aside, &moved).unwrap();
+    }
+}
+
+#[test]
+fn notes_a_sparse_checkout_leaves_out_are_not_committed_as_deleted() {
+    let f = two_projects();
+    let args = ["sparse-checkout", "set", "repos/myproj"];
+    git(&f.profile, &f.thoughts, &args);
+    assert!(!f.thoughts.join("repos/otherproj").exists());
+    f.note("repos/myproj/shared/new.md", "new\n");
+
+    for _ in 0..2 {
+        let out = f.sync();
+        assert!(out.status.success(), "{}", stderr(&out));
+    }
+
+    let names = tracked(&f, &f.remote);
+    assert!(names.contains("repos/otherproj/shared/a.md"), "{names}");
+    assert!(names.contains("repos/myproj/shared/new.md"), "{names}");
+    let commits = git(&f.profile, &f.thoughts, &["log", "--format=%s"]);
+    assert_eq!(commits.matches("Sync thoughts").count(), 2, "{commits}");
+}
+
+#[test]
+fn notes_missing_because_their_folder_is_gone_are_not_committed_as_deleted() {
+    let mut lost = Vec::new();
+    for own_notes in [true, false] {
+        for remove in ["repos", "repos/myproj"] {
+            if !own_notes && remove != "repos" {
+                continue; // Nothing of this project is tracked, so nothing can be lost.
+            }
+            let f = two_projects();
+            if !own_notes {
+                for name in ["a.md", "b.md"] {
+                    std::fs::remove_file(f.thoughts.join("repos/myproj/shared").join(name))
+                        .unwrap();
+                }
+                assert!(f.sync().status.success());
+            }
+            let head = f.head(&f.thoughts);
+            let folder = f.thoughts.join(remove);
+            let aside = f.profile.join("aside");
+            std::fs::rename(&folder, &aside).unwrap();
+            if remove == "repos" {
+                std::fs::create_dir(&folder).unwrap();
+            }
+
+            let out = f.sync();
+            if out.status.success() || f.head(&f.remote) != head {
+                lost.push((remove, own_notes));
+                continue;
+            }
+            let message = stderr(&out);
+            assert_stop_is_clear(&message, remove);
+            for part in ["git restore", "uninit"] {
+                assert!(message.contains(part), "{part}: {message}");
+            }
+
+            if remove == "repos" {
+                std::fs::remove_dir(&folder).unwrap();
+            }
+            std::fs::rename(&aside, &folder).unwrap();
+            assert!(f.sync().status.success());
+            assert_eq!(tracked(&f, &f.remote), tracked(&f, &f.thoughts));
+            assert_eq!(f.head(&f.remote), head);
+        }
+    }
+    assert!(lost.is_empty(), "committed as deleted: {lost:?}");
+}
+
+#[test]
+fn deleting_every_note_in_the_linked_folder_still_syncs() {
+    let f = two_projects();
+    for name in ["a.md", "b.md"] {
+        std::fs::remove_file(f.thoughts.join("repos/myproj/shared").join(name)).unwrap();
+    }
+
+    let out = f.sync();
+
+    assert!(out.status.success(), "{}", stderr(&out));
+    let names = tracked(&f, &f.remote);
+    assert!(!names.contains("myproj"), "{names}");
+    assert!(names.contains("otherproj"), "{names}");
+}
+
+/// Git removes the emptied folder, which looks the same as one that went missing.
+#[test]
+fn a_project_someone_else_emptied_does_not_block_later_syncs() {
+    let f = two_projects();
+    let other = f.profile.join("other");
+    f.commit_on_remote("theirs.md", "theirs\n");
+    let args = ["rm", "--quiet", "-r", "repos/myproj"];
+    git(&f.profile, &other, &args);
+    git(&f.profile, &other, &["commit", "--quiet", "-m", "emptied"]);
+    git(&f.profile, &other, &["push", "--quiet"]);
+    let out = f.sync();
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert!(!f.thoughts.join("repos/myproj/shared").exists());
+
+    f.note("later.md", "later\n");
+    std::fs::remove_file(f.thoughts.join("repos/otherproj/shared/a.md")).unwrap();
+    let out = f.sync();
+
+    assert!(out.status.success(), "{}", stderr(&out));
+    let names = tracked(&f, &f.remote);
+    assert!(names.contains("later.md"), "{names}");
+    assert!(!names.contains("otherproj/shared/a.md"), "{names}");
+}
+
+/// Empty folders made by init would make the missing notes look deleted on purpose.
+#[test]
+fn init_does_not_put_empty_folders_where_notes_went_missing() {
+    let mut lost = Vec::new();
+    for (remove, project, force) in [
+        ("repos", "myproj", false),
+        ("repos/myproj", "myproj", false),
+        ("repos/myproj", "myproj", true),
+        ("repos", "brand-new", true),
+    ] {
+        let f = two_projects();
+        let head = f.head(&f.remote);
+        let folder = f.thoughts.join(remove);
+        std::fs::rename(&folder, f.profile.join("aside")).unwrap();
+        if remove == "repos" {
+            std::fs::create_dir(&folder).unwrap();
+        }
+
+        let mut args = vec!["thoughts", "init", "--yes", "--directory", project];
+        if force {
+            args.push("--force");
+        }
+        args.extend(["--config-file", f.config.to_str().unwrap()]);
+        let out = run_in(&f.profile, &f.code, &args);
+        let synced = f.sync();
+
+        if out.status.success() || synced.status.success() || f.head(&f.remote) != head {
+            lost.push((remove, project, force));
+            continue;
+        }
+        assert_stop_is_clear(&stderr(&out), remove);
+        assert!(!f.thoughts.join("repos").join(project).exists());
+    }
+    assert!(lost.is_empty(), "{lost:?}");
+}

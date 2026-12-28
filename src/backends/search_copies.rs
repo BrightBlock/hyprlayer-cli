@@ -13,50 +13,119 @@ use crate::git_ops::blob_ids;
 /// Every name of one file shares this.
 type FileId = (u64, u64);
 
-/// Notes reached through `thoughts/`, relative to it.
-pub fn list_notes(thoughts_dir: &Path) -> Result<Vec<PathBuf>> {
-    let mut notes = Vec::new();
-    collect_notes(thoughts_dir, thoughts_dir, &mut HashSet::new(), &mut notes)?;
-    Ok(notes)
+/// One file in the notes folder.
+pub struct Note {
+    /// Where it shows up in `thoughts/`.
+    pub shown: PathBuf,
+    pub real: PathBuf,
 }
 
-fn collect_notes(
-    dir: &Path,
-    base_dir: &Path,
-    visited: &mut HashSet<PathBuf>,
-    notes: &mut Vec<PathBuf>,
-) -> Result<()> {
-    if !visited.insert(fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf())) {
-        return Ok(());
-    }
-    for entry in fs::read_dir(dir).with_context(|| format!("Couldn't read {}", dir.display()))? {
-        let entry = entry?;
-        let path = entry.path();
-        let file_name = entry.file_name();
-        let name = file_name.to_string_lossy();
-        if name.starts_with('.') || name == "CLAUDE.md" || name == "searchable" {
-            continue;
-        }
+/// The notes `thoughts/` leads to. A person's links may lead anywhere, even into `searchable/`.
+pub fn list_notes(thoughts_dir: &Path, roots: &[NotesRoot]) -> Result<Vec<Note>> {
+    let mut search = Search {
+        area: NotesArea::of(thoughts_dir, roots),
+        visited: HashSet::new(),
+        notes: Vec::new(),
+    };
+    let real = fs::canonicalize(thoughts_dir)
+        .with_context(|| format!("Couldn't read {}", thoughts_dir.display()))?;
+    search.collect(Path::new(""), &real)?;
+    Ok(search.notes)
+}
 
-        let file_type = entry.file_type()?;
-        let (is_dir, is_file) = if file_type.is_symlink() {
-            fs::metadata(&path)
-                .map(|m| (m.is_dir(), m.is_file()))
-                .unwrap_or((false, false))
-        } else {
-            (file_type.is_dir(), file_type.is_file())
-        };
-        if is_dir {
-            collect_notes(&path, base_dir, visited, notes)?;
-        } else if is_file {
-            notes.extend(path.strip_prefix(base_dir).ok().map(Path::to_path_buf));
+/// The folders that hold notes, with every link resolved.
+pub struct NotesArea {
+    folders: Vec<PathBuf>,
+    /// Holds copies, never notes, even if it sits inside one of `folders`.
+    searchable: Option<PathBuf>,
+}
+
+impl NotesArea {
+    pub fn of(thoughts_dir: &Path, roots: &[NotesRoot]) -> Self {
+        let searchable = thoughts_dir.join("searchable");
+        let is_real =
+            fs::symlink_metadata(&searchable).is_ok_and(|metadata| !metadata.is_symlink());
+        let mut folders: Vec<PathBuf> = Vec::new();
+        for folder in roots.iter().flat_map(NotesRoot::folders) {
+            // Any of these can be a link itself, so being named inside another says nothing.
+            if let Ok(folder) = fs::canonicalize(folder)
+                && !folders.iter().any(|outer| folder.starts_with(outer))
+            {
+                folders.push(folder);
+            }
+        }
+        Self {
+            folders,
+            searchable: fs::canonicalize(searchable).ok().filter(|_| is_real),
         }
     }
-    Ok(())
+
+    /// `real` must be resolved already.
+    pub fn contains(&self, real: &Path) -> bool {
+        self.folders.iter().any(|folder| real.starts_with(folder)) && !self.is_searchable(real)
+    }
+
+    fn is_searchable(&self, real: &Path) -> bool {
+        self.searchable
+            .as_ref()
+            .is_some_and(|searchable| real.starts_with(searchable))
+    }
+
+    fn ids(&self) -> HashSet<FileId> {
+        let mut files = Vec::new();
+        for folder in &self.folders {
+            walk(folder, &mut Vec::new(), &mut files, &mut Vec::new());
+        }
+        files.retain(|file| !self.is_searchable(file));
+        files.iter().filter_map(|file| file_id(file).ok()).collect()
+    }
+}
+
+struct Search {
+    area: NotesArea,
+    visited: HashSet<PathBuf>,
+    notes: Vec<Note>,
+}
+
+impl Search {
+    fn collect(&mut self, shown: &Path, real: &Path) -> Result<()> {
+        if self.area.is_searchable(real) || !self.visited.insert(real.to_path_buf()) {
+            return Ok(());
+        }
+        for entry in
+            fs::read_dir(real).with_context(|| format!("Couldn't read {}", real.display()))?
+        {
+            let entry = entry?;
+            let file_name = entry.file_name();
+            let name = file_name.to_string_lossy();
+            if name.starts_with('.') || name == "CLAUDE.md" || name == "searchable" {
+                continue;
+            }
+
+            let shown = shown.join(&file_name);
+            let (mut real, mut kind) = (entry.path(), entry.file_type()?);
+            if kind.is_symlink() {
+                let followed = fs::canonicalize(&real)
+                    .and_then(|real| fs::metadata(&real).map(|metadata| (real, metadata)));
+                let Ok((target, metadata)) = followed else {
+                    continue;
+                };
+                if !self.area.contains(&target) {
+                    continue;
+                }
+                (real, kind) = (target, metadata.file_type());
+            }
+            if kind.is_dir() {
+                self.collect(&shown, &real)?;
+            } else if kind.is_file() && self.area.contains(&real) {
+                self.notes.push(Note { shown, real });
+            }
+        }
+        Ok(())
+    }
 }
 
 /// What the copies were made from, read while the links in `thoughts/` still lead there.
-#[derive(Default)]
 pub struct Sources {
     ids: HashSet<FileId>,
     /// Each link's name and target.
@@ -64,10 +133,10 @@ pub struct Sources {
 }
 
 impl Sources {
-    pub fn of(thoughts_dir: &Path, notes: &[PathBuf]) -> Self {
+    pub fn of(thoughts_dir: &Path, notes: &[Note]) -> Self {
         let ids = notes
             .iter()
-            .filter_map(|note| file_id(&thoughts_dir.join(note)).ok())
+            .filter_map(|note| file_id(&note.real).ok())
             .collect();
         let links = fs::read_dir(thoughts_dir)
             .into_iter()
@@ -87,10 +156,18 @@ impl Sources {
     }
 }
 
-fn path_inside(path: &Path, root: &Path) -> Option<PathBuf> {
+/// `path` as seen from `root`, even when what it leads to is gone.
+pub fn path_inside(path: &Path, root: &Path) -> Option<PathBuf> {
     let strip = |path: &Path, root: &Path| path.strip_prefix(root).ok().map(Path::to_path_buf);
-    strip(&plain_path(path), &plain_path(root))
-        .or_else(|| strip(&fs::canonicalize(path).ok()?, &fs::canonicalize(root).ok()?))
+    let (path, root) = (plain_path(path), plain_path(root));
+    strip(&path, &root).or_else(|| {
+        let found = path
+            .ancestors()
+            .find_map(|above| Some((above, fs::canonicalize(above).ok()?)));
+        let (above, real) = found?;
+        let whole = real.join(path.strip_prefix(above).ok()?);
+        strip(&whole, &fs::canonicalize(&root).ok()?)
+    })
 }
 
 /// Removes the copies in `searchable`, never through a link, and returns whatever had to stay.
@@ -109,11 +186,12 @@ pub fn clear(searchable: &Path, sources: &Sources, roots: &[NotesRoot]) -> Vec<P
     kept.extend(hidden);
 
     remove_where(&mut files, |file| is_one_of(file, &sources.ids));
+    if !files.is_empty() {
+        let thoughts_dir = searchable.parent().unwrap_or(searchable);
+        let ids = NotesArea::of(thoughts_dir, roots).ids();
+        remove_where(&mut files, |file| is_one_of(file, &ids));
+    }
     for root in roots {
-        if !files.is_empty() {
-            let ids = ids_under(root);
-            remove_where(&mut files, |file| is_one_of(file, &ids));
-        }
         // An editor or `git pull` that replaces a note leaves the copy alone with the old text.
         if !files.is_empty() {
             let recorded = recorded_in_history(root, sources, searchable, &files);
@@ -138,7 +216,9 @@ fn walk(dir: &Path, dirs: &mut Vec<PathBuf>, files: &mut Vec<PathBuf>, other: &m
             for entry in entries {
                 let path = entry.path();
                 match entry.file_type() {
-                    Ok(kind) if kind.is_dir() => walk(&path, dirs, files, other),
+                    Ok(kind) if kind.is_dir() && entry.file_name() != ".git" => {
+                        walk(&path, dirs, files, other)
+                    }
                     Ok(kind) if kind.is_file() => files.push(path),
                     _ => other.push(path),
                 }
@@ -152,21 +232,9 @@ fn remove_where(files: &mut Vec<PathBuf>, is_copy: impl Fn(&Path) -> bool) {
     files.retain(|file| !(is_copy(file) && fs::remove_file(file).is_ok()));
 }
 
+/// A copy has at least two names, so a file with one can only have been matched with itself.
 fn is_one_of(file: &Path, ids: &HashSet<FileId>) -> bool {
-    file_id(file).is_ok_and(|id| ids.contains(&id))
-}
-
-fn ids_under(root: &NotesRoot) -> HashSet<FileId> {
-    let mut files = Vec::new();
-    for dir in [&root.repos_dir, &root.global_dir] {
-        walk(
-            &root.path.join(dir),
-            &mut Vec::new(),
-            &mut files,
-            &mut Vec::new(),
-        );
-    }
-    files.iter().filter_map(|file| file_id(file).ok()).collect()
+    has_another_name(file).unwrap_or(false) && file_id(file).is_ok_and(|id| ids.contains(&id))
 }
 
 /// The files whose exact text the notes repository once held for the same note.
@@ -224,9 +292,29 @@ fn file_id(file: &Path) -> io::Result<FileId> {
     fs::metadata(file).map(|metadata| (metadata.dev(), metadata.ino()))
 }
 
-/// Std's own accessors are unstable on Windows.
+#[cfg(unix)]
+fn has_another_name(file: &Path) -> io::Result<bool> {
+    use std::os::unix::fs::MetadataExt;
+    fs::metadata(file).map(|metadata| metadata.nlink() > 1)
+}
+
 #[cfg(windows)]
 fn file_id(file: &Path) -> io::Result<FileId> {
+    let info = file_information(file)?;
+    let index = (u64::from(info.nFileIndexHigh) << 32) | u64::from(info.nFileIndexLow);
+    Ok((u64::from(info.dwVolumeSerialNumber), index))
+}
+
+#[cfg(windows)]
+fn has_another_name(file: &Path) -> io::Result<bool> {
+    file_information(file).map(|info| info.nNumberOfLinks > 1)
+}
+
+/// Std's own accessors are unstable on Windows.
+#[cfg(windows)]
+fn file_information(
+    file: &Path,
+) -> io::Result<windows_sys::Win32::Storage::FileSystem::BY_HANDLE_FILE_INFORMATION> {
     use std::os::windows::io::AsRawHandle;
     use windows_sys::Win32::Storage::FileSystem::{
         BY_HANDLE_FILE_INFORMATION, GetFileInformationByHandle,
@@ -237,6 +325,5 @@ fn file_id(file: &Path) -> io::Result<FileId> {
     if unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) } == 0 {
         return Err(io::Error::last_os_error());
     }
-    let index = (u64::from(info.nFileIndexHigh) << 32) | u64::from(info.nFileIndexLow);
-    Ok((u64::from(info.dwVolumeSerialNumber), index))
+    Ok(info)
 }
