@@ -7,14 +7,13 @@
 mod common;
 use common::*;
 
-use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
@@ -177,17 +176,6 @@ fn answer(
     Ok(())
 }
 
-fn sha256(bytes: &[u8]) -> String {
-    hex::encode(Sha256::digest(bytes))
-}
-
-fn sums<'a>(assets: impl IntoIterator<Item = (&'a str, &'a [u8])>) -> String {
-    assets
-        .into_iter()
-        .map(|(name, bytes)| format!("{}  {name}\n", sha256(bytes)))
-        .collect()
-}
-
 fn bundle_sums() -> String {
     sums(bundles().iter().map(|(n, b)| (n.as_str(), b.as_slice())))
 }
@@ -200,58 +188,6 @@ fn api_body<'a>(assets: impl IntoIterator<Item = (&'a str, &'a [u8])>) -> String
         })
         .collect();
     serde_json::json!({ "assets": assets }).to_string()
-}
-
-/// The live `assets/` tree, packed the way `scripts/build-asset-bundles.sh` does.
-fn bundles() -> &'static [(String, Vec<u8>); 2] {
-    static BUNDLES: OnceLock<[(String, Vec<u8>); 2]> = OnceLock::new();
-    BUNDLES.get_or_init(|| ["claude", "codex"].map(|h| (bundle_name(h), pack(h))))
-}
-
-fn bundle_name(harness: &str) -> String {
-    format!("hyprlayer-assets-{harness}-{VERSION}.tar.gz")
-}
-
-fn pack(harness: &str) -> Vec<u8> {
-    let root = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("assets")
-        .join(harness);
-    let mut files = Vec::new();
-    collect(&root, &root, &mut files);
-    let listed: Vec<_> = files
-        .iter()
-        .map(|(path, bytes)| serde_json::json!({ "path": path, "sha256": sha256(bytes) }))
-        .collect();
-    let manifest = serde_json::json!({
-        "version": VERSION,
-        "harness": harness,
-        "min_cli_version": "1.6.0",
-        "files": listed,
-    });
-    files.push(("manifest.json".into(), manifest.to_string().into_bytes()));
-
-    let gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
-    let mut tar = tar::Builder::new(gz);
-    for (path, bytes) in &files {
-        let mut header = tar::Header::new_ustar();
-        header.set_size(bytes.len() as u64);
-        header.set_mode(0o644);
-        tar.append_data(&mut header, path, bytes.as_slice())
-            .unwrap();
-    }
-    tar.into_inner().unwrap().finish().unwrap()
-}
-
-fn collect(root: &Path, dir: &Path, files: &mut Vec<(String, Vec<u8>)>) {
-    for entry in std::fs::read_dir(dir).unwrap().flatten() {
-        let path = entry.path();
-        if path.is_dir() {
-            collect(root, &path, files);
-        } else if entry.file_name() != ".DS_Store" {
-            let key = path.strip_prefix(root).unwrap().to_str().unwrap();
-            files.push((key.replace('\\', "/"), std::fs::read(&path).unwrap()));
-        }
-    }
 }
 
 const PROXY_VARS: [&str; 4] = ["HTTPS_PROXY", "HTTP_PROXY", "ALL_PROXY", "NO_PROXY"];

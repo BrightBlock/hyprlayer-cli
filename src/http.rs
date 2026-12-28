@@ -7,11 +7,14 @@
 use std::io::Read as _;
 use std::net::IpAddr;
 use std::path::Path;
+use std::sync::Arc;
 use std::time::Duration;
 
 use chrono::{DateTime, Local, Utc};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
+
+use crate::tls;
 
 #[derive(Debug)]
 pub enum HttpError {
@@ -26,7 +29,13 @@ pub enum HttpError {
 impl std::fmt::Display for HttpError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            HttpError::Network(e) => write!(f, "network error: {e}"),
+            HttpError::Network(e) => {
+                write!(f, "network error: {e}")?;
+                match tls::untrusted_help(e) {
+                    Some(help) => write!(f, "\n{help}"),
+                    None => Ok(()),
+                }
+            }
             HttpError::Status(code, body) => write!(f, "HTTP {code}: {body}"),
             HttpError::RateLimited(until) => {
                 f.write_str(
@@ -45,6 +54,12 @@ impl std::fmt::Display for HttpError {
 }
 
 impl std::error::Error for HttpError {}
+
+impl HttpError {
+    pub fn is_refused_certificate(&self) -> bool {
+        matches!(self, HttpError::Network(e) if tls::rejection(e).is_some())
+    }
+}
 
 impl From<ureq::Error> for HttpError {
     fn from(e: ureq::Error) -> Self {
@@ -77,7 +92,8 @@ fn agent(url: &str, timeout: Duration) -> ureq::Agent {
 fn build_agent(url: &str, timeout: Duration, follow_redirects: bool) -> ureq::Agent {
     let mut b = ureq::AgentBuilder::new()
         .timeout(timeout)
-        .user_agent(concat!("hyprlayer-cli/", env!("CARGO_PKG_VERSION")));
+        .user_agent(concat!("hyprlayer-cli/", env!("CARGO_PKG_VERSION")))
+        .tls_connector(Arc::new(tls::Connector));
     if !follow_redirects {
         b = b.redirects(0);
     }
