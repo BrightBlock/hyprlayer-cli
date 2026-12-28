@@ -262,7 +262,10 @@ fn a_pull_that_cannot_start_fails_with_gits_reason_and_keeps_the_commit() {
         let out = f.sync();
         let message = stderr(&out);
         assert!(!out.status.success(), "{state}: sync exited 0");
-        assert!(message.contains("git pull --rebase failed: "), "{message}");
+        assert!(
+            message.starts_with("Error: Couldn't pull the notes: "),
+            "{message}"
+        );
         assert!(message.contains(reason), "{state}: {message}");
         assert!(tracked(&f, &f.thoughts).contains("mine.md"), "{state}");
     }
@@ -387,14 +390,14 @@ fn two_projects() -> Fixture {
     f
 }
 
-/// The desktop app may cut the message after its first sentence.
+/// The desktop app may show only the first line.
 fn assert_stop_is_clear(message: &str, folder: &str) {
     assert_stop_says(message, folder, "nothing was committed");
 }
 
 fn assert_stop_says(message: &str, folder: &str, what: &str) {
     let message = message.replace('\\', "/");
-    let first = message.split(". ").next().unwrap();
+    let first = message.lines().next().unwrap();
     assert!(first.starts_with("Error: "), "{message}");
     assert!(first.contains(folder), "{folder}: {message}");
     assert!(first.contains(what), "{message}");
@@ -616,7 +619,8 @@ fn a_project_someone_else_emptied_does_not_block_later_syncs() {
     // Git dropped the emptied folder, so its link leads nowhere until init makes it again.
     let message = stderr(&out);
     assert!(message.contains("is out of date"), "{message}");
-    assert!(message.contains("`hyprlayer thoughts init`"), "{message}");
+    let command = printed(&message, "hyprlayer");
+    assert_eq!(command, "hyprlayer thoughts init", "{message}");
     let args = "thoughts init --yes --directory myproj --config-file";
     let args: Vec<_> = args
         .split(' ')
@@ -666,11 +670,12 @@ fn init_does_not_put_empty_folders_where_notes_went_missing() {
     assert!(lost.is_empty(), "{lost:?}");
 }
 
-/// The part of `message` between backticks that starts with `start`.
+/// The command on a line of its own that starts with `start`.
 fn printed(message: &str, start: &str) -> String {
-    let mut quoted = message.split('`').skip(1).step_by(2);
-    quoted
-        .find(|text| text.starts_with(start))
+    message
+        .lines()
+        .filter_map(|line| line.strip_prefix("    "))
+        .find(|line| line.starts_with(start))
         .unwrap_or_else(|| panic!("no {start}: {message}"))
         .to_string()
 }

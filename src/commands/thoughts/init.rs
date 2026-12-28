@@ -88,7 +88,8 @@ pub fn init(args: InitArgs) -> Result<()> {
         }
         if Confirm::with_theme(&ColorfulTheme::default())
             .with_prompt("Remove stale mappings from config?")
-            .default(true)
+            // A repo on a drive that isn't connected looks stale too.
+            .default(false)
             .interact()?
         {
             hyprlayer_config.thoughts_mut().remove_mappings(&orphaned);

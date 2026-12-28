@@ -85,10 +85,9 @@ fn print_bundle_freshness(config: &HyprlayerConfig) {
             .map(|s| HumanTime::from(UNIX_EPOCH + Duration::from_secs(s)))
     });
     if let Some(ht) = last_check {
-        println!(
-            "  Last attempt: {}",
-            ht.to_text_en(Accuracy::Rough, Tense::Past).cyan()
-        );
+        let ago = ht.to_text_en(Accuracy::Rough, Tense::Past);
+        let ago = ago.replace("now ago", "just now");
+        println!("  Last attempt: {}", ago.cyan());
     }
 }
 

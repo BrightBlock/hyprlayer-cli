@@ -60,7 +60,8 @@ impl ThoughtsBackend for AnytypeBackend {
             eprintln!(
                 "{}",
                 format!(
-                    "Warning: env var {} is not set. Set it before starting Claude or Codex. \
+                    "Warning: env var {} is not set.\n\
+                     Set it before starting Claude or Codex.\n\
                      Issue an API key in Anytype under Settings → API Keys.",
                     env_var
                 )
@@ -130,8 +131,9 @@ fn reconcile_anytype_mcp(env_var: &str) {
     }
     if !found_cli {
         eprintln!(
-            "warning: neither Claude Code nor Codex is available on PATH; \
-             install either CLI, then rerun `hyprlayer thoughts init --force` to register Anytype MCP"
+            "warning: neither Claude Code nor Codex is available on PATH.\n\n\
+             To register Anytype MCP, install either CLI, then run:\n    \
+             hyprlayer thoughts init --force"
         );
     }
 }

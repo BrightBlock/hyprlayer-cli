@@ -1,6 +1,6 @@
 use anyhow::Result;
 
-use crate::agents::{UnreadableEntry, settle_commands};
+use crate::agents::{UnreadableEntry, conflict_steps};
 use crate::cli::{AiReinstallArgs, AiStatusArgs, BundleChoiceArgs, ConfigArgs};
 use crate::commands::ai::{install_claude_hook_if_applicable, record_install};
 use crate::config::HyprlayerConfig;
@@ -37,10 +37,9 @@ pub fn reinstall(args: AiReinstallArgs) -> Result<()> {
     })?;
     if !crate::agents::bundle_set_is_installed(&desired_version, &kept) {
         anyhow::bail!(
-            "Claude + Codex agent setup is incomplete because an existing path was left untouched. \
-             Run 'hyprlayer ai status{flags}' to list the conflicts, then settle each with {}. \
+            "Claude + Codex agent setup is incomplete because an existing path was left untouched.\n\n{}\n\
              Settling the last one finishes the install.",
-            settle_commands(&flags)
+            conflict_steps(&flags)
         );
     }
     record_install(&mut hyprlayer_config, &config_path, sha)?;

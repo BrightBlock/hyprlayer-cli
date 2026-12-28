@@ -77,10 +77,9 @@ fn recursive_run_error(command: &str, root: &Path) -> anyhow::Error {
     anyhow::anyhow!(
         "Refusing to run `hyprlayer thoughts {command}` from inside your thoughts \
          repository ({}).\n\
-         The current directory is the thoughts repo (or a `thoughts/` symlink that \
-         points into it). Running `{command}` here would recursively manage the \
-         thoughts repo and could add stray folders at its root, bypassing the commit \
-         guards.\n\
+         The current directory is the thoughts repo, or a `thoughts/` symlink that points into it.\n\
+         Running `{command}` here would recursively manage the thoughts repo and could add stray \
+         folders at its root, bypassing the commit guards.\n\n\
          cd into the code repository you want to manage and run it from there.",
         root.display(),
     )
@@ -171,18 +170,23 @@ pub fn guard_git_thoughts_root(
     match classify_git_target(root, repos_dir, global_dir) {
         ThoughtsDirState::CreateNew | ThoughtsDirState::AdoptHeuristic => Ok(()),
         ThoughtsDirState::NotGitRepo => Err(anyhow::anyhow!(
-            "{0} is not a git repository. The git backend requires the thoughts \
-             location to be an existing git repository — create one with \
-             `git init \"{0}\"` (or clone your thoughts repo there), then re-run init.\n\
-             Re-run with --force to create and initialize it automatically.",
+            "{0} is not a git repository.\n\
+             The git backend requires the thoughts location to be an existing git repository.\n\n\
+             Clone your thoughts repo there, or create one:\n    \
+             git init \"{0}\"\n\
+             Then re-run init.\n\n\
+             Or re-run init with --force to create and initialize it automatically.",
             root.display(),
         )),
         ThoughtsDirState::Reject => Err(anyhow::anyhow!(
-            "{} doesn't look like a hyprlayer thoughts directory: it's a git \
-             repository that isn't a thoughts repo (no `{}` and `{}` folders, and \
-             no commit made by `hyprlayer thoughts sync`).\n\
-             Point init at your thoughts repository, a new/empty repo, or re-run \
-             with --force to use this directory anyway.",
+            "{} doesn't look like a hyprlayer thoughts directory.\n\
+             It's a git repository, but it doesn't have both a `{}` and a `{}` folder. With only \
+             one of them, it needs a commit with Hyprlayer's own message, such as \
+             `Sync thoughts - <date>`.\n\
+             A clone of your notes can look like this too: Git leaves out empty folders, and \
+             `sync -m` replaces that message.\n\n\
+             If these are your notes, re-run init with --force.\n\n\
+             If not, point init at your thoughts repository or a new/empty repo.",
             root.display(),
             repos_dir,
             global_dir,

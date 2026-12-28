@@ -43,7 +43,7 @@ pub(crate) fn checksum_file_digests(tag: &str) -> Result<Option<Digests>> {
         .map(Some)
         .ok_or_else(|| {
             anyhow!(
-                "{CHECKSUM_FILE} for {tag} is not a valid checksum file. \
+                "{CHECKSUM_FILE} for {tag} is not a valid checksum file.\n\
              A proxy or sign-in page may have answered instead of GitHub."
             )
         })
