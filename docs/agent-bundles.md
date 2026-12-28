@@ -75,7 +75,9 @@ From **1.6.6** it trusts the certificates installed on your computer (the macOS
 keychain, the Windows Root store or your Linux distribution's), those in the PEM
 file `SSL_CERT_FILE` names and the directory `SSL_CERT_DIR` names, and its own
 built-in list. Each adds to the others, so a wrong path never takes one away.
-Hostname and expiry are always checked.
+Only certificate authorities in date count: a server's own certificate, or one
+macOS or Windows is set to distrust, isn't added. Hostname and expiry are always
+checked.
 
 To check a download by hand (`shasum -a 256` on macOS):
 

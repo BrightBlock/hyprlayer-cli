@@ -37,14 +37,23 @@ struct Ca {
 
 /// Made at run time, so no private key is ever committed.
 fn ca() -> Ca {
+    let ca = IsCa::Ca(BasicConstraints::Unconstrained);
+    signer(ca, &[KeyUsagePurpose::KeyCertSign], None)
+}
+
+/// A certificate whose key signs others, whether or not it says it may.
+fn signer(is_ca: IsCa, key_usages: &[KeyUsagePurpose], parent: Option<&Ca>) -> Ca {
     let mut params = CertificateParams::new(Vec::<String>::new()).unwrap();
-    params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
-    params.key_usages = vec![KeyUsagePurpose::KeyCertSign];
+    params.is_ca = is_ca;
+    params.key_usages = key_usages.to_vec();
     params
         .distinguished_name
         .push(DnType::CommonName, "hyprlayer test company CA");
     let key = KeyPair::generate().unwrap();
-    let cert = params.self_signed(&key).unwrap();
+    let cert = match parent {
+        Some(parent) => params.signed_by(&key, &parent.issuer).unwrap(),
+        None => params.self_signed(&key).unwrap(),
+    };
     Ca {
         pem: cert.pem(),
         der: cert.der().to_vec(),
@@ -61,9 +70,13 @@ struct Proxy {
 
 impl Proxy {
     fn start(fault: Fault) -> Self {
+        Self::signed_by(ca(), fault)
+    }
+
+    fn signed_by(ca: Ca, fault: Fault) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
-        let ca = Arc::new(ca());
+        let ca = Arc::new(ca);
         let seen = Arc::new(Mutex::new(Vec::new()));
         let (signer, log) = (Arc::clone(&ca), Arc::clone(&seen));
         std::thread::spawn(move || {
@@ -407,6 +420,47 @@ fn an_unusable_ssl_cert_file_is_reported() {
             assert!(stderr.contains(UNUSABLE), "{case}: {stderr}");
         }
     }
+}
+
+#[test]
+fn only_an_authority_can_vouch_for_a_server() {
+    let ca = || IsCa::Ca(BasicConstraints::Unconstrained);
+    let signs = KeyUsagePurpose::KeyCertSign;
+    for (case, not_ca) in [
+        ("says no", signer(IsCa::ExplicitNoCa, &[], None)),
+        ("says nothing", signer(IsCa::NoCa, &[], None)),
+        (
+            "may not sign",
+            signer(ca(), &[KeyUsagePurpose::DigitalSignature], None),
+        ),
+    ] {
+        let proxy = Proxy::signed_by(not_ca, Fault::None);
+        let dir = tempfile::tempdir().unwrap();
+        let pem = file(dir.path(), "server.pem", &proxy.ca.pem);
+
+        let case = format!("not a ca {case}");
+        for stderr in
+            assert_both_refuse(&proxy, &format!("{case} file"), &[("SSL_CERT_FILE", &pem)])
+        {
+            assert!(stderr.contains(UNTRUSTED[0]), "{case}: {stderr}");
+            assert!(stderr.contains(UNUSABLE), "{case}: {stderr}");
+            assert!(stderr.contains("certificate authority"), "{case}: {stderr}");
+        }
+        assert_both_refuse(
+            &proxy,
+            &format!("{case} dir"),
+            &[("SSL_CERT_DIR", dir.path())],
+        );
+    }
+
+    let root = signer(ca(), std::slice::from_ref(&signs), None);
+    let intermediate = signer(ca(), &[signs], Some(&root));
+    let proxy = Proxy::signed_by(intermediate, Fault::None);
+    let dir = tempfile::tempdir().unwrap();
+    let server = signer(IsCa::ExplicitNoCa, &[], None);
+    let mixed = format!("{}{}", server.pem, proxy.ca.pem);
+    let pem = file(dir.path(), "mixed.pem", mixed);
+    assert_both_work(&proxy, "ca intermediate", &[("SSL_CERT_FILE", &pem)]);
 }
 
 #[test]
