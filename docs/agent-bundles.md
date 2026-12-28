@@ -83,7 +83,8 @@ hyprlayer ai status --json --read-only
 ```
 
 Plain `ai status` runs the startup checks first, which can download and link the
-agent files. `--read-only` writes nothing at all.
+agent files. `--read-only` writes nothing at all. With
+`HYPRLAYER_SKIP_AGENT_CHECK=1` set, startup leaves the agent files and the Stop hook alone.
 
 Besides `platforms`, the JSON lists `providers`: `claude`, `codex`, `opencode`
 and `antigravity`, each `linked` when every folder it reads is healthy.
@@ -116,9 +117,11 @@ stored target, so it still counts as linked.
 ## Conflicts
 
 A file, folder or link of yours at a name Hyprlayer ships is listed in
-`conflicts`. So is a whole link folder that is itself a link, and an entry that
-can't be read, since Hyprlayer can't tell whose it is. A reinstall or upgrade
-stops at an unreadable entry until you make it readable or settle it. You choose:
+`conflicts`. So is a whole link folder that is itself a link, a link such as
+`~/.agents` that leads into Hyprlayer's own store, and an entry that can't be
+read, since Hyprlayer can't tell whose it is. A reinstall or upgrade stops at an
+unreadable entry until you make it readable or settle it. If `~/.agents` links to
+`~/.claude`, a skill they share is listed once. You choose:
 
 ```bash
 hyprlayer ai resolve --replace "<path>" --keep "<path>" [--no-backup] [--json]
@@ -130,6 +133,9 @@ the paths you name: other edits it would drop are still saved. `--keep` records
 the path in `agentsKept`: it counts as healthy and updates leave it alone until
 the file is gone or you replace it. Every choice in one call is applied, or
 none.
+
+If the downloaded version itself was edited, conflicts can't be listed or settled
+until `ai reinstall` has saved the edit and downloaded a clean copy.
 
 An `ai reinstall --version X` or `--unpin` that meets a conflict saves no pin
 change, so `ai status` and `ai resolve` still mean the saved version. Give them
@@ -154,17 +160,18 @@ folder stay until a reinstall or upgrade replaces it, and are saved then. Either
 way one line says how many files were saved and where:
 `agent-backups/<time>/` in Hyprlayer's config folder, under `.claude` or
 `.codex`. A skill that several folders share is saved once, under `.claude`.
-Edits from more than one version get a folder per version.
+Edits from more than one version get a folder per version. When `ai resolve`
+backs up what it replaces, edits it saves too go under `edited` in the same folder.
 
 To keep a change for good, put the saved file in an agent or skill with a new
 name. Hyprlayer never touches those. Copy files, not an installed agent or skill
 itself: that can be a link, and a copied link is still Hyprlayer's and is
 removed. For a whole skill, `cp -RL` copies the files.
 
-Replacing your own link to an older version's folder saves the edits below it
-too, even with `--no-backup`.
+Replacing your own link into the store saves the edits below it that would go
+out of use, even with `--no-backup`.
 
-If a backup can't be made, nothing is changed: `ai reinstall` stops with the
+If a backup can't be made, no agent file is changed: `ai reinstall` stops with the
 reason, while a startup check warns and lets your command run. A failed download
 also leaves the edit where it is. `hyprlayer ai status --read-only` lists files
 edited in place without replacing them.

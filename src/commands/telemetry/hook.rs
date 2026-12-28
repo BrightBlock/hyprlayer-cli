@@ -231,10 +231,36 @@ fn ensure_owner_safe(_path: &Path) -> Result<()> {
     Ok(())
 }
 
+/// Typed so that only someone who asked for telemetry is told.
+#[derive(Debug)]
+pub struct SettingsInStore {
+    settings: PathBuf,
+    link: PathBuf,
+}
+
+impl std::error::Error for SettingsInStore {}
+
+impl std::fmt::Display for SettingsInStore {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "The Stop hook was not changed, because {} leads into Hyprlayer's own agent files. \
+             Remove the link {} or point it elsewhere, then run this again.",
+            self.settings.display(),
+            self.link.display()
+        )
+    }
+}
+
 /// Atomic write via `secure_fs::open_secure` with `create_new` so the
 /// temp file is created with `O_NOFOLLOW | O_EXCL` (mode 0600 on Unix).
 /// PID + nanosecond suffix avoids collision with parallel installs.
 fn write_atomic(path: &Path, root: &Value) -> Result<()> {
+    // An edited version no longer matches its checksums, and is rejected.
+    if let Some(link) = crate::agents::link_exposing_store(path) {
+        let settings = path.to_path_buf();
+        return Err(SettingsInStore { settings, link }.into());
+    }
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
     }
@@ -358,6 +384,15 @@ fn remove_hook(root: &mut Value) -> bool {
         }
     }
     changed
+}
+
+/// Whether settings are the shipped ones plus our hook, however formatted.
+pub fn is_only_addition(settings: &[u8], shipped: &[u8]) -> bool {
+    let parse = |bytes| serde_json::from_slice::<Value>(bytes).ok();
+    let (Some(mut settings), Some(shipped)) = (parse(settings), parse(shipped)) else {
+        return false;
+    };
+    remove_hook(&mut settings) && settings == shipped
 }
 
 fn has_hook(root: &Value) -> bool {

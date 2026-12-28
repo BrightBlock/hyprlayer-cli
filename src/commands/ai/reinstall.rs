@@ -14,7 +14,7 @@ pub fn reinstall(args: AiReinstallArgs) -> Result<()> {
     } = args;
     let config_path = config.path()?;
     let choice = BundleChoiceArgs { version, unpin };
-    let flags = format!("{}{}", choice.version_flag()?, config_flag(&config));
+    let flags = choice.flags(&config)?;
 
     let mut hyprlayer_config = config.load_if_exists()?.unwrap_or_default();
 
@@ -31,7 +31,7 @@ pub fn reinstall(args: AiReinstallArgs) -> Result<()> {
     };
     let sha = install().map_err(|mut error| {
         if let Some(entry) = error.downcast_mut::<UnreadableEntry>() {
-            entry.settle = settle_commands(&flags);
+            entry.flags = flags.clone();
         }
         error
     })?;
@@ -74,12 +74,9 @@ impl BundleChoiceArgs {
         })
     }
 
-    /// What the next command must repeat. Empty unless a version was asked for.
+    /// What the next command must repeat.
     pub fn flags(&self, config: &ConfigArgs) -> Result<String> {
-        Ok(match self.is_given() {
-            true => format!("{}{}", self.version_flag()?, config_flag(config)),
-            false => String::new(),
-        })
+        Ok(format!("{}{}", self.version_flag()?, config_flag(config)))
     }
 }
 

@@ -428,6 +428,11 @@ fn ensure_bundle_set_in(cfg: &mut config::HyprlayerConfig, now: i64) -> bool {
             if setup_backed_off {
                 return pruned;
             }
+            if agents::needs_the_person(&error) {
+                cfg.last_agent_check = Some(now);
+                eprintln!("{error}");
+                return true;
+            }
             eprintln!(
                 "Failed to repair Claude + Codex agent links: {error}. \
                  Run 'hyprlayer ai reinstall' to retry."
