@@ -1,0 +1,3 @@
+# `cross` hides the environment from its container; release.yml sets this one.
+[build.env]
+passthrough = ["HYPRLAYER_RELEASE_BUILD"]

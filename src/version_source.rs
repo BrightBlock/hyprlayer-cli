@@ -1,10 +1,10 @@
 //! Per-install-method version sources. Returns whatever the user's channel
 //! actually has — notifying a Winget user about an unmerged tag points them
-//! at a version they can't install. `None` means "source unreachable or PM
-//! hasn't caught up"; callers suppress the notification.
+//! at a version they can't install. `None` means "no usable answer, or PM
+//! hasn't caught up"; an error means GitHub couldn't be reached.
 
 use crate::agents;
-use crate::http;
+use crate::http::{self, HttpError};
 use crate::release;
 use crate::version::InstallMethod;
 use serde::Deserialize;
@@ -19,15 +19,19 @@ const MAX_RELEASE_HOPS: usize = 3;
 /// tight enough that a hung child can't extend startup beyond ~10s.
 const PACKAGE_MANAGER_TIMEOUT: Duration = Duration::from_secs(10);
 
-pub fn latest_available_for(method: &InstallMethod) -> Option<String> {
-    match method {
+/// Scoop installs only scripts, and Windows finds those by their full name alone.
+pub const SCOOP: &str = if cfg!(windows) { "scoop.cmd" } else { "scoop" };
+
+pub fn latest_available_for(method: &InstallMethod) -> Result<Option<String>, HttpError> {
+    Ok(match method {
         InstallMethod::Homebrew => homebrew_cli_version(),
         InstallMethod::Scoop => scoop_cli_version(),
         InstallMethod::Aur => aur_helper_version(),
-        InstallMethod::Cargo => github_release_version(),
         InstallMethod::Winget => winget_cli_version(),
-        InstallMethod::WindowsInstaller | InstallMethod::Unknown => github_release_version(),
-    }
+        InstallMethod::Cargo | InstallMethod::WindowsInstaller | InstallMethod::Unknown => {
+            return github_release_version();
+        }
+    })
 }
 
 /// Bounded by `PACKAGE_MANAGER_TIMEOUT` — a hung `brew` / `winget` can't
@@ -101,7 +105,7 @@ fn parse_homebrew_outdated(body: &str) -> Option<Option<String>> {
 }
 
 fn scoop_cli_version() -> Option<String> {
-    let body = package_manager_stdout("scoop", &["cat", "hyprlayer"], &[])?;
+    let body = package_manager_stdout(SCOOP, &["cat", "hyprlayer"], &[])?;
     parse_scoop_manifest(&body)
 }
 
@@ -162,19 +166,26 @@ enum Hop<'a> {
 
 /// The web page redirects to the latest full release's tag, at no API cost.
 /// A renamed repo adds a hop to its new address first.
-fn github_release_version() -> Option<String> {
+fn github_release_version() -> Result<Option<String>, HttpError> {
     let deadline = Instant::now() + VERSION_SOURCE_TIMEOUT;
     let mut url = format!("{}/{}/releases/latest", release::web_base(), agents::REPO);
     for _ in 0..MAX_RELEASE_HOPS {
         // One budget for every hop, since this can run at startup.
-        let left = deadline.checked_duration_since(Instant::now())?;
-        let target = http::redirect_target(&url, left).ok()??;
-        match release_hop(&target)? {
-            Hop::Tag(version) => return Some(version.to_string()),
-            Hop::Latest => url = target,
+        let Some(left) = deadline.checked_duration_since(Instant::now()) else {
+            break;
+        };
+        let target = match http::redirect_target(&url, left) {
+            Ok(Some(target)) => target,
+            Err(e @ HttpError::Network(_)) => return Err(e),
+            Ok(None) | Err(_) => break,
+        };
+        match release_hop(&target) {
+            Some(Hop::Tag(version)) => return Ok(Some(version.to_string())),
+            Some(Hop::Latest) => url = target,
+            None => break,
         }
     }
-    None
+    Ok(None)
 }
 
 /// A redirect within GitHub's release pages, for any repo; `None` for anywhere else.

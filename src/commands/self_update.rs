@@ -35,7 +35,14 @@ pub fn run(args: SelfUpdateArgs) -> Result<()> {
             run_cargo(&info)
         }
         InstallMethod::Winget => dispatch_pm("winget", &["upgrade", "BrightBlock.Hyprlayer"]),
-        InstallMethod::Scoop => dispatch_pm("scoop", &["update", "hyprlayer"]),
+        InstallMethod::Scoop => {
+            dispatch_pm(version_source::SCOOP, &["update", "hyprlayer"])?;
+            eprintln!(
+                "If Scoop skipped hyprlayer because it is running, \
+                 close it and run `scoop update hyprlayer`."
+            );
+            Ok(())
+        }
         InstallMethod::Aur => dispatch_aur(),
         InstallMethod::WindowsInstaller | InstallMethod::Unknown => {
             let Some(info) = preflight_update_info(method, args.force)? else {
@@ -69,7 +76,13 @@ fn report_update_status(method: InstallMethod, force: bool) -> Result<()> {
 
 fn latest_update_info(method: InstallMethod, force: bool) -> Result<Option<UpdateInfo>> {
     let current = env!("CARGO_PKG_VERSION").to_string();
-    let latest = version_source::latest_available_for(&method).ok_or_else(|| {
+    let latest = version_source::latest_available_for(&method).map_err(|e| {
+        anyhow!(
+            "Could not reach GitHub to look for a new version ({e}). \
+             Check your connection and try again. Behind a proxy, set HTTPS_PROXY."
+        )
+    })?;
+    let latest = latest.ok_or_else(|| {
         anyhow!(
             "Unable to determine the latest installable version for this install method ({method:?}). \
              The release source may be unreachable, or the package manager may not yet have this package."
@@ -199,19 +212,22 @@ fn direct_update(info: &UpdateInfo, quiet: bool) -> Result<()> {
     integrity::verify_sha256(&bin_path, expected)
         .with_context(|| format!("Integrity check failed for `{asset}`"))?;
 
-    replace_current_exe(&bin_path).context("Atomic swap failed")?;
-    Ok(())
+    remove_leftovers();
+    replace_current_exe(&bin_path)
 }
 
 #[cfg(not(windows))]
 fn replace_current_exe(bin_path: &Path) -> Result<()> {
-    self_replace::self_replace(bin_path)?;
-    Ok(())
+    self_replace::self_replace(bin_path)
+        .context("Nothing changed: could not replace the hyprlayer binary")
 }
 
 #[cfg(windows)]
 fn replace_current_exe(bin_path: &Path) -> Result<()> {
-    let exe = std::env::current_exe()?.canonicalize()?;
+    const ERROR_SHARING_VIOLATION: i32 = 32;
+
+    let shown = std::env::current_exe()?;
+    let exe = shown.canonicalize()?;
     let dir = exe
         .parent()
         .ok_or_else(|| anyhow!("current executable has no parent directory"))?;
@@ -224,31 +240,121 @@ fn replace_current_exe(bin_path: &Path) -> Result<()> {
         uuid::Uuid::new_v4().simple()
     ));
 
-    std::fs::copy(bin_path, &staged)
-        .with_context(|| format!("failed to stage replacement beside `{}`", exe.display()))?;
+    // On disk first, so only two renames stand between the old binary and the new.
+    let copied = std::fs::copy(bin_path, &staged).and_then(|_| {
+        let file = std::fs::File::options().write(true).open(&staged)?;
+        file.sync_all()
+    });
+    if let Err(e) = copied {
+        let _ = std::fs::remove_file(&staged);
+        return Err(e).with_context(|| {
+            format!(
+                "Nothing changed: could not write the new version beside `{}`",
+                shown.display()
+            )
+        });
+    }
 
     if let Err(e) = std::fs::rename(&exe, &backup) {
         let _ = std::fs::remove_file(&staged);
-        return Err(e)
-            .with_context(|| format!("failed to preserve old executable `{}`", exe.display()));
+        if e.raw_os_error() == Some(ERROR_SHARING_VIOLATION) {
+            bail!(
+                "Nothing changed: `{}` is in use by another program. \
+                 Close other hyprlayer programs and try again.",
+                shown.display()
+            );
+        }
+        return Err(e).with_context(|| {
+            format!(
+                "Nothing changed: could not move the old version of `{}` aside",
+                shown.display()
+            )
+        });
     }
 
     if let Err(replace_err) = std::fs::rename(&staged, &exe) {
-        let rollback = std::fs::rename(&backup, &exe);
+        let restored = restore(&backup, &exe);
         let _ = std::fs::remove_file(&staged);
-        return match rollback {
-            Ok(()) => Err(replace_err)
-                .with_context(|| format!("failed to move replacement into `{}`", exe.display())),
-            Err(rollback_err) => Err(anyhow!(
-                "failed to move replacement into `{}` ({replace_err}); rollback also failed ({rollback_err}); old executable remains at `{}`",
-                exe.display(),
-                backup.display()
+        return match restored {
+            Ok(()) => Err(replace_err).with_context(|| {
+                format!(
+                    "Nothing changed: could not move the new version into `{}`, so the old one was put back. \
+                     Close other hyprlayer programs and try again",
+                    shown.display()
+                )
+            }),
+            Err(restore_err) => Err(anyhow!(
+                "The update failed ({replace_err}) and the old version could not be put back ({restore_err}). \
+                 To restore it, rename `{}` to `{}`.",
+                backup.display(),
+                shown.display()
             )),
         };
     }
 
     let _ = self_replace::self_delete_at(&backup);
     Ok(())
+}
+
+/// Retries because a virus scanner can briefly hold a file that just moved.
+#[cfg(windows)]
+fn restore(backup: &Path, exe: &Path) -> std::io::Result<()> {
+    for _ in 0..20 {
+        if std::fs::rename(backup, exe).is_ok() {
+            return Ok(());
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    std::fs::copy(backup, exe).map(|_| ())
+}
+
+/// Windows keeps an old binary while a program runs it, and self_replace never tries again.
+fn remove_leftovers() {
+    let exe = std::env::current_exe().and_then(|exe| exe.canonicalize());
+    let beside = exe.ok().and_then(|exe| exe.parent().map(Path::to_path_buf));
+    for dir in [Some(std::env::temp_dir()), beside.clone()]
+        .into_iter()
+        .flatten()
+    {
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            let Some(name) = name.to_str() else { continue };
+            let ours = is_self_replace_leftover(name)
+                || (Some(&dir) == beside.as_ref() && is_swap_leftover(name, &entry));
+            if ours {
+                let _ = std::fs::remove_file(entry.path());
+            }
+        }
+    }
+}
+
+fn is_self_replace_leftover(name: &str) -> bool {
+    let id = name.strip_prefix(".hyprlayer.").and_then(|rest| {
+        rest.strip_suffix(".__relocated__.exe")
+            .or_else(|| rest.strip_suffix(".__selfdelete__.exe"))
+    });
+    id.is_some_and(|id| id.len() == 32 && id.bytes().all(|b| b.is_ascii_lowercase()))
+}
+
+fn is_swap_leftover(name: &str, entry: &std::fs::DirEntry) -> bool {
+    let Some((id, kind)) = name
+        .strip_prefix(".hyprlayer-")
+        .and_then(|rest| rest.split_once('-'))
+    else {
+        return false;
+    };
+    // Another update may be about to move a fresh one into place.
+    let stale = || {
+        let age = entry.metadata().and_then(|m| m.modified()).ok();
+        age.and_then(|at| at.elapsed().ok())
+            .is_some_and(|age| age > Duration::from_secs(60 * 60))
+    };
+    id.len() == 32
+        && id.bytes().all(|b| b.is_ascii_hexdigit())
+        && (kind == "old.exe" || (kind == "new.exe" && stale()))
 }
 
 fn target_triple() -> Option<&'static str> {
