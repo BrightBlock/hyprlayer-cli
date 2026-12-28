@@ -140,8 +140,13 @@ impl Sandbox {
     }
 
     fn run(&self, args: &[&str]) -> Output {
+        self.run_with(&[], args)
+    }
+
+    fn run_with(&self, env: &[(&str, &str)], args: &[&str]) -> Output {
         let mut cmd = Command::new(hyprlayer_bin());
         isolate(&mut cmd, &self.home)
+            .envs(env.iter().copied())
             .current_dir(&self.home)
             .args(args)
             .env("HYPRLAYER_DISABLE_BACKGROUND_FLUSH", "1")
@@ -192,9 +197,19 @@ impl Sandbox {
         let args: Vec<&str> = command
             .split(' ')
             .skip(1)
-            .map(|word| if word == "\"<path>\"" { &path } else { word })
+            .map(|word| match word {
+                "\"<path>\"" => &path,
+                word => word.trim_matches('"'),
+            })
             .collect();
         self.ok(&args)
+    }
+
+    /// Their own link from `live` to a folder of this version in the store.
+    fn link_into_store(&self, live: &str, stored: &str) {
+        let live = self.path(live);
+        fs::create_dir_all(live.parent().unwrap()).unwrap();
+        symlink(self.store().join(stored), live).unwrap();
     }
 
     fn pin(&self) -> Value {
@@ -1398,7 +1413,7 @@ fn an_unreadable_entry_in_another_version_can_be_settled() {
     let _locked = Locked::unreadable(sandbox.path(".claude/agents/c.md"));
 
     let advice = refused(&sandbox.run(&["ai", "reinstall", "--version", OTHER]));
-    assert!(advice.contains("Nothing was changed"), "{advice}");
+    assert!(advice.contains("No agent files were changed"), "{advice}");
     sandbox.follow(&advice, KEEP, ".claude/agents/c.md");
 
     assert_eq!(sandbox.pin(), OTHER);
@@ -1414,9 +1429,323 @@ fn an_unreadable_entry_met_by_a_download_can_be_settled() {
     let _locked = Locked::unreadable(sandbox.path(path));
 
     let advice = refused(&sandbox.run(&["ai", "reinstall", "--version", "1.6.5"]));
-    assert!(advice.contains("Nothing was changed"), "{advice}");
+    assert!(advice.contains("No agent files were changed"), "{advice}");
     sandbox.follow(&advice, KEEP, path);
 
     assert_eq!(sandbox.pin(), "1.6.5");
     assert_eq!(sandbox.status()["installed"], true);
+}
+
+/// Every entry of the store, so that damage to it shows.
+fn stored(sandbox: &Sandbox) -> BTreeMap<PathBuf, String> {
+    let mut all = sandbox.snapshot();
+    all.retain(|path, _| path.starts_with(sandbox.store()));
+    all
+}
+
+#[test]
+fn a_folder_inside_the_store_is_a_conflict_and_the_store_stays_whole() {
+    let shared: &[&str] = &["codex", "opencode", "antigravity"];
+    for (link, harness, provider, affects, live) in [
+        (
+            ".agents",
+            "claude",
+            "codex",
+            shared,
+            ".agents/skills/commit",
+        ),
+        // Holds no `skills` folder, and must not be given one.
+        (
+            ".codex",
+            "codex",
+            "codex",
+            &["codex"],
+            ".codex/skills/commit",
+        ),
+        (
+            ".claude",
+            "claude",
+            "claude",
+            &["claude", "opencode"],
+            ".claude/skills/commit",
+        ),
+    ] {
+        let sandbox = Sandbox::downloaded();
+        sandbox.link_into_store(link, harness);
+        let before = stored(&sandbox);
+        let listed = |kept| json!([conflict(sandbox.str(link), provider, affects, "link", kept)]);
+
+        refused(&sandbox.run(&["ai", "reinstall"]));
+        sandbox.ok(&["ai", "status"]);
+        assert_eq!(stored(&sandbox), before, "{link}");
+        let status = sandbox.status();
+        assert_eq!(status["conflicts"], listed(false));
+        assert_eq!(status["installed"], false);
+
+        let kept = sandbox.resolved(&[("--keep", link)]);
+        assert_eq!(kept["installed"], true, "{kept}");
+        sandbox.ok(&["ai", "reinstall"]);
+        sandbox.ok(&["ai", "status"]);
+        assert_eq!(sandbox.status()["conflicts"], listed(true));
+        assert_eq!(stored(&sandbox), before, "{link}");
+
+        let out = sandbox.resolved(&[("--replace", link)]);
+        assert_eq!(out["installed"], true, "{out}");
+        assert_eq!(out["conflicts"], json!([]));
+        assert!(!sandbox.path(link).is_symlink());
+        assert!(sandbox.is_link_to_store(live));
+        assert_eq!(stored(&sandbox), before, "{link}");
+        assert_eq!(
+            fs::read_link(out["replaced"][0]["backup"].as_str().unwrap()).unwrap(),
+            sandbox.store().join(harness)
+        );
+    }
+}
+
+#[test]
+#[cfg(debug_assertions)]
+fn a_forced_download_leaves_a_folder_inside_the_store_alone() {
+    for (link, harness) in [
+        (".agents", "claude"),
+        (".codex", "codex"),
+        (".claude", "claude"),
+    ] {
+        let sandbox = Sandbox::downloaded();
+        let port = publish(VERSION, &sandbox.store()).to_string();
+        let force = || {
+            let env = [("HYPRLAYER_TEST_GITHUB_PORT", port.as_str())];
+            refused(&sandbox.run_with(&env, &["ai", "reinstall", "--force"]))
+        };
+        sandbox.link_into_store(link, harness);
+        let bodies = || -> BTreeMap<PathBuf, String> {
+            let all = stored(&sandbox).into_iter();
+            all.map(|(path, value)| match value.starts_with("file") {
+                true => (path.clone(), fs::read_to_string(&path).unwrap()),
+                false => (path, value),
+            })
+            .collect()
+        };
+        let before = bodies();
+
+        for _ in 0..2 {
+            let error = force();
+            assert!(error.contains("incomplete"), "{link}: {error}");
+            assert_eq!(bodies(), before, "{link}");
+        }
+    }
+}
+
+#[test]
+#[cfg(debug_assertions)]
+fn following_the_advice_settles_a_folder_linked_to_an_edited_version() {
+    let sandbox = Sandbox::downloaded();
+    let port = publish(VERSION, &sandbox.store()).to_string();
+    let run = |args: &[&str]| sandbox.run_with(&[("HYPRLAYER_TEST_GITHUB_PORT", &port)], args);
+    sandbox.link_into_store(".agents/skills", "claude/skills");
+    refused(&run(&["ai", "reinstall"]));
+    sandbox.write(".agents/skills/commit/SKILL.md", "mine\n");
+
+    let status = sandbox.ok(&["ai", "status", "--read-only"]);
+    let path = sandbox.str(".agents/skills");
+    let resolve = refused(&run(&["ai", "resolve", "--replace", &path]));
+    for out in [&text(&status), &resolve] {
+        assert!(out.contains("'hyprlayer ai reinstall'"), "{out}");
+    }
+
+    let advice = refused(&run(&["ai", "reinstall"]));
+    assert!(advice.contains("agent-backups"), "{advice}");
+    sandbox.follow(&advice, REPLACE, ".agents/skills");
+    assert_eq!(sandbox.status()["installed"], true);
+    assert_eq!(sandbox.read(".agents/skills/commit/SKILL.md"), "commit\n");
+}
+
+#[test]
+#[cfg(debug_assertions)]
+fn an_edited_version_and_an_unreadable_file_are_settled_by_the_advice() {
+    let sandbox = Sandbox::downloaded();
+    let port = publish(VERSION, &sandbox.store()).to_string();
+    let run = |args: &[&str]| sandbox.run_with(&[("HYPRLAYER_TEST_GITHUB_PORT", &port)], args);
+    sandbox.ok(&["ai", "reinstall"]);
+    sandbox.write(".claude/agents/a.md", "edited\n");
+    fs::remove_file(sandbox.path(".claude/agents/b.md")).unwrap();
+    sandbox.write(".claude/agents/b.md", "my b\n");
+    let locked = Locked::unreadable(sandbox.path(".claude/agents/b.md"));
+
+    let advice = refused(&run(&["ai", "reinstall"]));
+    assert!(!advice.contains("ai resolve"), "a dead end: {advice}");
+    assert!(advice.contains("'hyprlayer ai reinstall'"), "{advice}");
+
+    drop(locked);
+    let advice = refused(&run(&["ai", "reinstall"]));
+    sandbox.follow(&advice, KEEP, ".claude/agents/b.md");
+    assert_eq!(sandbox.status()["installed"], true);
+    assert_eq!(sandbox.read(".claude/agents/b.md"), "my b\n");
+}
+
+#[test]
+fn one_skill_reached_by_two_names_is_one_conflict() {
+    for (flag, name) in [
+        ("--replace", ".claude/skills/commit"),
+        ("--replace", ".agents/skills/commit"),
+        ("--keep", ".claude/skills/commit"),
+        ("--keep", ".agents/skills/commit"),
+    ] {
+        let sandbox = Sandbox::downloaded();
+        sandbox.write(".claude/skills/commit/SKILL.md", "my commit\n");
+        symlink(sandbox.path(".claude"), sandbox.path(".agents")).unwrap();
+        let listed = |kept| {
+            json!([conflict(
+                sandbox.str(".claude/skills/commit"),
+                "claude",
+                &["claude", "codex", "opencode", "antigravity"],
+                "folder",
+                kept
+            )])
+        };
+        assert_eq!(sandbox.status()["conflicts"], listed(false));
+
+        let out = sandbox.resolved(&[(flag, name)]);
+
+        assert_eq!(out["installed"], true, "{flag} {name}: {out}");
+        if flag == "--replace" {
+            assert_eq!(out["conflicts"], json!([]));
+            let backup = Path::new(out["replaced"][0]["backup"].as_str().unwrap());
+            let saved = fs::read_to_string(backup.join("SKILL.md")).unwrap();
+            assert_eq!(saved, "my commit\n");
+        } else {
+            assert_eq!(out["conflicts"], listed(true));
+            sandbox.ok(&["ai", "reinstall"]);
+            assert_eq!(
+                sandbox.read(".claude/skills/commit/SKILL.md"),
+                "my commit\n"
+            );
+        }
+    }
+}
+
+#[test]
+fn both_names_of_one_skill_can_be_replaced_in_one_call() {
+    let sandbox = Sandbox::downloaded();
+    sandbox.write(".claude/skills/commit/SKILL.md", "my commit\n");
+    symlink(sandbox.path(".claude"), sandbox.path(".agents")).unwrap();
+
+    let out = sandbox.resolved(&[
+        ("--replace", ".agents/skills/commit"),
+        ("--replace", ".claude/skills/commit"),
+    ]);
+
+    assert_eq!(out["installed"], true, "{out}");
+    assert_eq!(out["replaced"].as_array().unwrap().len(), 1, "{out}");
+}
+
+#[test]
+fn both_names_of_one_skill_kept_by_an_older_version_stay_kept() {
+    let sandbox = Sandbox::downloaded();
+    sandbox.write(".claude/skills/commit/SKILL.md", "my commit\n");
+    symlink(sandbox.path(".claude"), sandbox.path(".agents")).unwrap();
+    let mut config = sandbox.read_config();
+    config["agentsKept"] = json!([
+        sandbox.str(".agents/skills/commit"),
+        sandbox.str(".claude/skills/commit")
+    ]);
+    sandbox.write_config(config);
+
+    sandbox.ok(&["ai", "reinstall"]);
+
+    assert_eq!(sandbox.status()["installed"], true);
+    assert_eq!(
+        sandbox.read(".claude/skills/commit/SKILL.md"),
+        "my commit\n"
+    );
+}
+
+#[test]
+fn status_for_another_config_file_prints_commands_that_change_that_one() {
+    let sandbox = with_personal_files();
+    let theirs = sandbox.path("mine.json");
+    fs::copy(sandbox.config.join("config.json"), &theirs).unwrap();
+    let file = sandbox.str("mine.json");
+    let args = ["ai", "status", "--read-only", "--config-file", &file];
+    let before = sandbox.read_config();
+
+    let status = text(&sandbox.ok(&args));
+    sandbox.follow(&status, KEEP, ".claude/agents/a.md");
+
+    assert_eq!(sandbox.read_config(), before);
+    let saved: Value = serde_json::from_str(&sandbox.read("mine.json")).unwrap();
+    assert_eq!(
+        saved["agentsKept"],
+        json!([sandbox.str(".claude/agents/a.md")])
+    );
+}
+
+#[test]
+fn a_failed_resolve_leaves_an_old_config_as_it_was() {
+    let sandbox = with_personal_files();
+    sandbox.write_config(json!({ "version": 3, "disableUpdateCheck": true }));
+    write(&sandbox.config.join(".agents.lock"), "");
+    let before = sandbox.snapshot();
+
+    let path = sandbox.str(".claude/settings.json");
+    refused(&sandbox.run(&["ai", "resolve", "--replace", &path]));
+
+    assert_eq!(sandbox.snapshot(), before);
+}
+
+#[test]
+fn startup_warns_once_about_a_file_it_cannot_read() {
+    let (sandbox, _locked) = with_unreadable_files();
+
+    let out = sandbox.ok(&["ai", "status"]);
+
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(stderr.matches("can't tell whether").count(), 1, "{stderr}");
+    assert!(!stderr.contains("Nothing was changed"), "{stderr}");
+    assert!(sandbox.read_config()["lastAgentCheck"].is_i64());
+    refused(&sandbox.run(&["ai", "reinstall"]));
+}
+
+#[test]
+#[cfg(debug_assertions)]
+fn hyprlayers_own_hook_does_not_count_as_a_change_to_settings() {
+    let sandbox = Sandbox::configured();
+    sandbox.write_config(json!({
+        "version": 4,
+        "disableUpdateCheck": true,
+        "telemetry": {
+            "mode": "anonymous",
+            "installationId": "11111111-2222-3333-4444-555555555555",
+            "deviceSalt": "deadbeefdeadbeefdeadbeefdeadbeef",
+            "lastEnrollmentCheck": 9_999_999_999u64
+        }
+    }));
+    sandbox.bundle(
+        "claude",
+        &[
+            ("agents/a.md", "our a\n"),
+            ("settings.json", r#"{"env": {"A": "1"}}"#),
+            ("skills/commit/SKILL.md", "commit\n"),
+        ],
+    );
+    sandbox.bundle("codex", &[("agents/a.toml", "name = \"our a\"\n")]);
+    let port = publish(VERSION, &sandbox.store()).to_string();
+    let force = || {
+        let env = [("HYPRLAYER_TEST_GITHUB_PORT", port.as_str())];
+        let out = sandbox.run_with(&env, &["ai", "reinstall", "--force"]);
+        assert!(out.status.success(), "{}", text(&out));
+        text(&out)
+    };
+
+    force();
+    let settings = sandbox.read(".claude/settings.json");
+    assert!(settings.contains("record-from-hook"), "{settings}");
+    let again = force();
+    assert!(!again.contains("settings.json"), "{again}");
+    assert_eq!(sandbox.read(".claude/settings.json"), settings);
+
+    let mine = settings.replace("\"1\"", "\"2\"");
+    sandbox.write(".claude/settings.json", &mine);
+    let kept = force();
+    assert!(kept.contains("Kept your modified settings.json"), "{kept}");
+    assert_eq!(sandbox.read(".claude/settings.json"), mine);
 }

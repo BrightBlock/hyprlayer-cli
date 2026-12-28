@@ -360,6 +360,15 @@ fn remove_hook(root: &mut Value) -> bool {
     changed
 }
 
+/// Whether settings are the shipped ones plus our hook, however formatted.
+pub fn is_only_addition(settings: &[u8], shipped: &[u8]) -> bool {
+    let parse = |bytes| serde_json::from_slice::<Value>(bytes).ok();
+    let (Some(mut settings), Some(shipped)) = (parse(settings), parse(shipped)) else {
+        return false;
+    };
+    remove_hook(&mut settings) && settings == shipped
+}
+
 fn has_hook(root: &Value) -> bool {
     let Some(stop) = root.pointer("/hooks/Stop").and_then(Value::as_array) else {
         return false;

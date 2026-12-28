@@ -1387,6 +1387,16 @@ fn link_targets_store(link: &Path, store_root: &Path) -> bool {
     store_target(link, store_root).is_some()
 }
 
+/// The nearest link above or at `path`, and the store path it gives `path`, if any.
+fn link_into_store(path: &Path, store_root: &Path) -> Option<(PathBuf, PathBuf)> {
+    let link = path.ancestors().find(|folder| {
+        fs::symlink_metadata(folder).is_ok_and(|metadata| metadata_is_link(&metadata))
+    })?;
+    let mut target = store_target(link, store_root)?;
+    target.extend(path.strip_prefix(link).ok()?);
+    Some((link.to_path_buf(), target))
+}
+
 fn link_targets_exactly(link: &Path, target: &Path) -> bool {
     is_same_plain_file(link, target)
         || absolute_link_target(link).is_ok_and(|actual| actual == target)
@@ -1570,8 +1580,12 @@ impl ActivationTransaction {
         let backup = backup_root.join("previous");
         if let Err(error) = fs::rename(live, &backup) {
             let _ = fs::remove_dir(&backup_root);
-            return Err(error)
-                .with_context(|| format!("Failed to stage rollback for {}", live.display()));
+            return Err(error).with_context(|| {
+                format!(
+                    "Could not move {}: another program may have it open, or you may not have permission",
+                    live.display()
+                )
+            });
         }
         Ok(Some(backup_root))
     }
@@ -1917,6 +1931,17 @@ fn plan_link_farm(
             unreadable: Vec::new(),
         });
     }
+    // Linking here would replace the store's own files with links to themselves.
+    if let Some((link, _)) = link_into_store(dest, store_root) {
+        return Ok(FarmPlan {
+            dest: dest.to_path_buf(),
+            active: false,
+            changes: Vec::new(),
+            preserved: vec![logical_prefix.to_string()],
+            conflicts: vec![(link, ConflictKind::Link)],
+            unreadable: Vec::new(),
+        });
+    }
     let active = match fs::symlink_metadata(dest) {
         Ok(metadata)
             if metadata.is_dir() && !metadata_is_link(&metadata) && !kept.contains(dest) =>
@@ -2053,7 +2078,9 @@ pub(crate) fn settle_commands(flags: &str) -> String {
 pub(crate) struct UnreadableEntry {
     path: PathBuf,
     reason: String,
-    pub settle: String,
+    /// `ai resolve` works only from a complete, unedited version.
+    can_resolve: bool,
+    pub flags: String,
 }
 
 impl std::error::Error for UnreadableEntry {}
@@ -2062,23 +2089,57 @@ impl fmt::Display for UnreadableEntry {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(
             f,
-            "Nothing was changed, because Hyprlayer can't tell whether {} is yours: {}. \
-             Make it readable, or settle it with {}",
+            "No agent files were changed, because Hyprlayer can't tell whether {} is yours: {}. ",
             self.path.display(),
-            self.reason,
-            self.settle
+            self.reason
+        )?;
+        match self.can_resolve {
+            true => write!(
+                f,
+                "Make it readable, or settle it with {}",
+                settle_commands(&self.flags)
+            ),
+            false => write!(
+                f,
+                "Make it readable or move it elsewhere, then run 'hyprlayer ai reinstall{}'",
+                self.flags
+            ),
+        }
+    }
+}
+
+#[derive(Debug)]
+pub(crate) struct BackupFailed(String);
+
+impl std::error::Error for BackupFailed {}
+
+impl fmt::Display for BackupFailed {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "No agent files were changed, because Hyprlayer could not back up the ones you edited: {}",
+            self.0
         )
     }
 }
 
+/// Whether a file of the person's stopped it, so a download would stop there too.
+pub(crate) fn needs_the_person(error: &anyhow::Error) -> bool {
+    error.is::<UnreadableEntry>() || error.is::<BackupFailed>()
+}
+
 /// Only status and resolve may work around an entry that can't be read.
-fn refuse_unreadable<'a>(plans: impl IntoIterator<Item = &'a FarmPlan>) -> Result<()> {
+fn refuse_unreadable<'a>(
+    plans: impl IntoIterator<Item = &'a FarmPlan>,
+    can_resolve: impl FnOnce() -> bool,
+) -> Result<()> {
     let first = plans.into_iter().find_map(|plan| plan.unreadable.first());
     if let Some((path, error)) = first {
         return Err(UnreadableEntry {
             path: path.clone(),
             reason: format!("{error:#}"),
-            settle: "'hyprlayer ai resolve'".to_string(),
+            can_resolve: can_resolve(),
+            flags: String::new(),
         }
         .into());
     }
@@ -2415,7 +2476,9 @@ fn plan_claude_root_files(
             Ok(metadata) if metadata.is_file() && !metadata_is_link(&metadata) => {
                 let existing = fs::read(&dest_path)
                     .with_context(|| format!("Failed to read {}", dest_path.display()))?;
-                if existing == bytes {
+                if existing == bytes
+                    || crate::commands::telemetry::hook::is_only_addition(&existing, &bytes)
+                {
                     continue;
                 }
                 let ours = previous_digests.as_ref().is_some_and(|digests| {
@@ -2561,6 +2624,19 @@ fn install_claude_bundle_set_with_failure(
     _quiet: bool,
     failure: Option<ActivationBoundary>,
 ) -> Result<SyncReport> {
+    let [
+        claude_skills_dest,
+        claude_agents_dest,
+        codex_agents_dest,
+        codex_skills_dest,
+        codex_native_skills_dest,
+    ] = merge_shared_roots(&[
+        claude_dest.join("skills"),
+        claude_dest.join("agents"),
+        codex_dest.join("agents"),
+        codex_skills_dest.to_path_buf(),
+        codex_dest.join("skills"),
+    ]);
     // These gates all run before the first destination mutation.
     let claude_manifest = claude_staged_manifest(claude_staged, pinned_version, version)?;
     let codex_manifest = codex_staged_manifest(codex_staged, pinned_version, version)?;
@@ -2592,7 +2668,7 @@ fn install_claude_bundle_set_with_failure(
     let claude_skills = plan_link_farm(
         Some(&prepared.claude_layout.join("skills")),
         Some(&claude_store.join("skills")),
-        &claude_dest.join("skills"),
+        &claude_skills_dest,
         "skills",
         store_root,
         &claude_known,
@@ -2602,7 +2678,7 @@ fn install_claude_bundle_set_with_failure(
     let claude_agents = plan_link_farm(
         Some(&prepared.claude_layout.join("agents")),
         Some(&claude_store.join("agents")),
-        &claude_dest.join("agents"),
+        &claude_agents_dest,
         "agents",
         store_root,
         &claude_known,
@@ -2612,7 +2688,7 @@ fn install_claude_bundle_set_with_failure(
     let codex_agents = plan_link_farm(
         Some(&prepared.codex_layout.join("agents")),
         Some(&codex_store.join("agents")),
-        &codex_dest.join("agents"),
+        &codex_agents_dest,
         "agents",
         store_root,
         &codex_known,
@@ -2622,7 +2698,7 @@ fn install_claude_bundle_set_with_failure(
     let codex_skills = plan_link_farm(
         Some(&prepared.claude_layout.join("skills")),
         Some(&claude_store.join("skills")),
-        codex_skills_dest,
+        &codex_skills_dest,
         "skills",
         store_root,
         &claude_known,
@@ -2632,40 +2708,52 @@ fn install_claude_bundle_set_with_failure(
     let codex_native_skills = plan_link_farm(
         Some(&prepared.claude_layout.join("skills")),
         Some(&claude_store.join("skills")),
-        &codex_dest.join("skills"),
+        &codex_native_skills_dest,
         "skills",
         store_root,
         &claude_known,
         prepared.staged.is_some(),
         kept,
     )?;
-    refuse_unreadable([
-        &claude_skills,
-        &claude_agents,
-        &codex_agents,
-        &codex_skills,
-        &codex_native_skills,
-    ])
-    .inspect_err(|_| {
+    let can_resolve = || {
         // `ai resolve` can only judge a version that is in the store.
         if let Some(staged) = &prepared.staged
             && fs::symlink_metadata(&prepared.generation).is_err()
         {
             let _ = fs::rename(staged, &prepared.generation);
         }
-    })?;
-    let root_files = plan_claude_root_files(
-        &prepared.claude_layout,
-        claude_dest,
-        &claude_manifest,
-        previous_claude.as_ref(),
+        stored_bundle_set_in(store_root, version).is_ok_and(|stored| stored.is_some())
+    };
+    refuse_unreadable(
+        [
+            &claude_skills,
+            &claude_agents,
+            &codex_agents,
+            &codex_skills,
+            &codex_native_skills,
+        ],
+        can_resolve,
     )?;
+    // Through such a link, our own files would land in the store.
+    let claude_in_store = link_into_store(claude_dest, store_root).is_some();
+    let root_files = match claude_in_store {
+        true => RootFilesPlan {
+            replacements: Vec::new(),
+            preserved: Vec::new(),
+        },
+        false => plan_claude_root_files(
+            &prepared.claude_layout,
+            claude_dest,
+            &claude_manifest,
+            previous_claude.as_ref(),
+        )?,
+    };
     let root_manifest = root_only_manifest(&claude_manifest);
     let root_manifest_bytes = serde_json::to_string_pretty(&root_manifest)
         .context("Failed to serialize the bundle manifest")?;
     let claude_record = claude_dest.join(INSTALLED_MANIFEST_FILE);
     let replace_claude_record =
-        file_needs_replacement(&claude_record, root_manifest_bytes.as_bytes())?;
+        !claude_in_store && file_needs_replacement(&claude_record, root_manifest_bytes.as_bytes())?;
     let codex_record = codex_dest.join(INSTALLED_MANIFEST_FILE);
     let remove_codex_record = fs::symlink_metadata(&codex_record)
         .is_ok_and(|metadata| metadata.is_file() && !metadata_is_link(&metadata));
@@ -2686,8 +2774,10 @@ fn install_claude_bundle_set_with_failure(
                 Some(_) => std::slice::from_ref(&prepared.generation),
                 None => &[],
             },
+            &[],
             plans,
             [&claude_known, &codex_known],
+            None,
             &mut transaction,
         )?;
         for plan in plans {
@@ -2825,8 +2915,11 @@ struct StoredBundleSet {
 /// missing, partial, or corrupt generation is a cache miss, so callers can
 /// fall back to fetching the pair.
 fn stored_bundle_set(version: &str) -> Result<Option<StoredBundleSet>> {
-    let store_root = agent_store_root()?;
-    let generation = store_version_dir(&store_root, version)?;
+    stored_bundle_set_in(&agent_store_root()?, version)
+}
+
+fn stored_bundle_set_in(store_root: &Path, version: &str) -> Result<Option<StoredBundleSet>> {
+    let generation = store_version_dir(store_root, version)?;
     let claude = generation.join(AgentTool::Claude.harness_slug());
     let codex = generation.join(CODEX_HARNESS);
 
@@ -2861,6 +2954,9 @@ fn link_farm_matches(
 ) -> bool {
     if kept.contains(dest) {
         return true;
+    }
+    if let Some((link, _)) = link_into_store(dest, store_root) {
+        return kept.contains(&link);
     }
     let Ok(metadata) = fs::symlink_metadata(dest) else {
         return false;
@@ -2932,7 +3028,13 @@ const PROVIDERS: [(&str, &str); 4] = [
     ("antigravity", "Antigravity"),
 ];
 
-fn farm_roots() -> Result<[PathBuf; FARM_COUNT]> {
+fn in_provider_order(reads: impl Fn(&str) -> bool) -> Vec<&'static str> {
+    let ids = PROVIDERS.iter().map(|(id, _)| *id);
+    ids.filter(|id| reads(id)).collect()
+}
+
+/// As the harnesses spell them; two can be one folder.
+fn harness_roots() -> Result<[PathBuf; FARM_COUNT]> {
     let claude = AgentTool::Claude.dest_dir()?;
     let codex = codex_dest_dir()?;
     Ok([
@@ -2942,6 +3044,42 @@ fn farm_roots() -> Result<[PathBuf; FARM_COUNT]> {
         codex_skills_dir()?,
         codex.join("skills"),
     ])
+}
+
+/// With `~/.agents` linked to `~/.claude`, one folder has two names: use the first.
+fn merge_shared_roots(roots: &[PathBuf; FARM_COUNT]) -> [PathBuf; FARM_COUNT] {
+    let real = roots.each_ref().map(|root| {
+        // A linked skills folder is a conflict of its own.
+        if fs::symlink_metadata(root).is_ok_and(|metadata| metadata_is_link(&metadata)) {
+            return None;
+        }
+        let parent = fs::canonicalize(root.parent()?).ok()?;
+        Some(parent.join(root.file_name()?))
+    });
+    std::array::from_fn(|i| {
+        let first = real.iter().position(|r| r.is_some() && *r == real[i]);
+        roots[first.unwrap_or(i)].clone()
+    })
+}
+
+fn farm_roots() -> Result<[PathBuf; FARM_COUNT]> {
+    Ok(merge_shared_roots(&harness_roots()?))
+}
+
+/// The name `farm_roots` gives a path, so that either spelling settles it.
+fn merged_name(path: &Path) -> PathBuf {
+    let Ok(spelled) = harness_roots() else {
+        return path.to_path_buf();
+    };
+    let merged = merge_shared_roots(&spelled);
+    spelled
+        .iter()
+        .zip(merged)
+        .find_map(|(from, mut to)| {
+            to.extend(path.strip_prefix(from).ok()?);
+            Some(to)
+        })
+        .unwrap_or_else(|| path.to_path_buf())
 }
 
 struct Farm {
@@ -3031,14 +3169,18 @@ impl LocalBundle {
     fn save_dropped_edits(
         &self,
         replaced: &[PathBuf],
+        still_linked: &[PathBuf],
         plans: &[FarmPlan],
+        into: Option<&Path>,
         transaction: &mut ActivationTransaction,
     ) -> Result<Option<String>> {
         edits::save_dropped_edits(
             &self.store_root,
             replaced,
+            still_linked,
             plans,
             [&self.claude_known, &self.codex_known],
+            into,
             transaction,
         )
     }
@@ -3065,11 +3207,15 @@ fn effective_kept(listed: &[String]) -> BTreeSet<PathBuf> {
     };
     listed
         .iter()
-        .map(PathBuf::from)
+        .map(|path| merged_name(Path::new(path)))
         .filter(|path| match fs::symlink_metadata(path) {
             // A link folder is ours to fill again only once it is a real one.
             Ok(metadata) if roots.contains(path) => {
                 metadata_is_link(&metadata) || !metadata.is_dir()
+            }
+            // Kept as the link that puts a link folder inside the store.
+            Ok(_) if roots.iter().any(|root| root.starts_with(path)) => {
+                link_targets_store(path, &store_root)
             }
             Ok(_) => !link_targets_store(path, &store_root),
             Err(error) => error.kind() != std::io::ErrorKind::NotFound,
@@ -3082,7 +3228,7 @@ pub(crate) fn prune_kept(config: &mut crate::config::HyprlayerConfig) -> BTreeSe
     let kept = effective_kept(&config.agents_kept);
     config
         .agents_kept
-        .retain(|path| kept.contains(Path::new(path)));
+        .retain(|path| kept.contains(&merged_name(Path::new(path))));
     kept
 }
 
@@ -3109,7 +3255,7 @@ pub(crate) fn bundle_set_is_installed(version: &str, kept: &BTreeSet<PathBuf>) -
 pub(crate) struct Conflict {
     pub path: String,
     provider: &'static str,
-    affects: &'static [&'static str],
+    affects: Vec<&'static str>,
     kind: ConflictKind,
     pub kept: bool,
 }
@@ -3128,12 +3274,21 @@ fn bundle_conflicts(version: &str, kept: &BTreeSet<PathBuf>) -> Vec<Conflict> {
         conflicts.extend(plan.conflicts.into_iter().map(|(path, kind)| Conflict {
             path: path.display().to_string(),
             provider,
-            affects,
+            affects: affects.to_vec(),
             kind,
             kept: kept.contains(&path),
         }));
     }
     conflicts.sort_by(|a, b| a.path.cmp(&b.path));
+    // Two link folders can share one conflict.
+    conflicts.dedup_by(|next, first| {
+        let same = next.path == first.path;
+        if same {
+            first.affects =
+                in_provider_order(|id| first.affects.contains(&id) || next.affects.contains(&id));
+        }
+        same
+    });
     conflicts
 }
 
@@ -3156,10 +3311,10 @@ pub(crate) fn repair_bundle_set_links(
         return Ok(None);
     };
     let plans = bundle.plans(kept)?;
-    refuse_unreadable(&plans)?;
+    refuse_unreadable(&plans, || true)?;
     let mut transaction = ActivationTransaction::default();
     let applied = bundle
-        .save_dropped_edits(&[], &plans, &mut transaction)
+        .save_dropped_edits(&[], &[], &plans, None, &mut transaction)
         .and_then(|saved| Ok((saved, apply_plans(&plans, &mut transaction)?)));
     let (saved, report) = match applied {
         Ok(success) => success,
@@ -3196,12 +3351,12 @@ pub(crate) struct Resolution {
     pub conflicts: Vec<Conflict>,
 }
 
-/// For a version asked for by flag: without it, no conflict can be found.
+/// Without a complete, unedited version, no conflict can be found.
 pub(crate) fn require_downloaded(version: &str, flags: &str) -> Result<()> {
     if LocalBundle::load(version)?.is_none() {
         anyhow::bail!(
-            "Version {version} of the agent files is not downloaded, or was edited. \
-             Run 'hyprlayer ai reinstall{flags}' first."
+            "Version {version} of the agent files is missing, edited or unreadable, so conflicts can't be listed. \
+             Run 'hyprlayer ai reinstall{flags}' first. It backs up your edits."
         );
     }
     Ok(())
@@ -3226,17 +3381,16 @@ pub(crate) fn resolve_conflicts(
     let mut chosen = config.clone();
     choice.apply_to(&mut chosen)?;
     let version = chosen.desired_assets_version().to_string();
-    if choice.is_given() {
-        require_downloaded(&version, flags)?;
-    }
+    require_downloaded(&version, flags)?;
     let mut kept = effective_kept(&config.agents_kept);
     let current = bundle_conflicts(&version, &kept);
     // Compared as written: resolving a link would name its target instead.
     let listed = |wanted: &PathBuf| -> Result<PathBuf> {
+        let name = merged_name(wanted);
         current
             .iter()
             .map(|conflict| PathBuf::from(&conflict.path))
-            .find(|path| path == wanted)
+            .find(|path| *path == name)
             .ok_or_else(|| {
                 anyhow::anyhow!(
                     "{} is not a conflict. Run 'hyprlayer ai status --json{flags}' to list them.",
@@ -3259,23 +3413,34 @@ pub(crate) fn resolve_conflicts(
     let mut transaction = ActivationTransaction::default();
     let mut saved = None;
     let applied = (|| -> Result<Vec<Replaced>> {
-        // A folder linked to the wanted version is relinked to the same files.
-        let wanted = store_version_dir(&bundle.store_root, &version)?;
         let unlinked: Vec<PathBuf> = replace
             .iter()
             .filter_map(|path| store_target(path, &bundle.store_root))
-            .filter(|target| !target.starts_with(&wanted))
             .collect();
-        let plans = bundle.plans(&kept)?;
-        saved = bundle.save_dropped_edits(&unlinked, &plans, &mut transaction)?;
-        for path in &replace {
-            transaction.remove_path(path)?;
-        }
-        apply_plans(&bundle.plans(&kept)?, &mut transaction)?;
+        // What a replaced folder is filled with again stays in use.
+        let still_linked: Vec<PathBuf> = bundle
+            .farms
+            .iter()
+            .filter(|farm| replace.iter().any(|path| farm.dest.starts_with(path)))
+            .map(|farm| farm.source.clone())
+            .collect();
         let backup_dir = match backup && !replace.is_empty() {
             true => Some(edits::new_backup_dir(&bundle.store_root, &mut transaction)?),
             false => None,
         };
+        // Apart, because an edit and a replaced skill can share a name.
+        let edited_dir = backup_dir.as_ref().map(|dir| dir.join("edited"));
+        saved = bundle.save_dropped_edits(
+            &unlinked,
+            &still_linked,
+            &bundle.plans(&kept)?,
+            edited_dir.as_deref(),
+            &mut transaction,
+        )?;
+        for path in &replace {
+            transaction.remove_path(path)?;
+        }
+        apply_plans(&bundle.plans(&kept)?, &mut transaction)?;
         let mut replaced = Vec::new();
         for path in &replace {
             let to = match &backup_dir {
@@ -3310,7 +3475,11 @@ pub(crate) fn resolve_conflicts(
                     "Resolving failed and rollback was incomplete: {rollback:#}"
                 )));
             }
-            return Err(error);
+            if needs_the_person(&error) {
+                return Err(error);
+            }
+            let reason = format!("Nothing was changed. {error}");
+            return Err(error.context(reason));
         }
     };
     transaction.commit();
@@ -3476,6 +3645,9 @@ pub(crate) fn print_bundle_set_status(
         println!(
             "  The next repair or upgrade saves them in agent-backups and puts Hyprlayer's copies back."
         );
+    }
+    if let Err(error) = require_downloaded(desired, flags) {
+        println!("  {error}");
     }
 }
 

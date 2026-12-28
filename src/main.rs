@@ -57,11 +57,13 @@ fn main() -> Result<()> {
     let cli = cli::Cli::parse();
 
     let config_path = cli.config_args().and_then(|a| a.path().ok());
+    // Set by the desktop app, whose background commands must not refresh agent files unseen.
+    let skip_agents = std::env::var_os("HYPRLAYER_SKIP_AGENT_CHECK").is_some_and(|v| v == "1");
     if !cli.skip_startup_checks() {
         version::run_startup_checks(
             config_path.as_deref(),
             cli.allows_background_flush(),
-            cli.allows_agent_provision(),
+            cli.allows_agent_provision() && !skip_agents,
             cli.allows_hook_repair(),
         );
     }
@@ -159,7 +161,8 @@ fn record_dispatch_event(
             Err(_) => return,
         },
     };
-    let Ok(cfg) = config::HyprlayerConfig::load(&resolved) else {
+    // `load` would upgrade an old config file even after a failed command.
+    let Ok((cfg, _)) = config::HyprlayerConfig::read(&resolved) else {
         return;
     };
     if !cfg.telemetry.is_recording() {
