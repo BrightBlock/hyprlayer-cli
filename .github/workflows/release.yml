@@ -59,10 +59,15 @@ jobs:
 
       - name: Build (cross)
         if: matrix.cross
+        env:
+          HYPRLAYER_RELEASE_BUILD: "1"
         run: cross build --release --target ${{ matrix.target }}
 
       - name: Build (native)
         if: ${{ !matrix.cross }}
+        # Only builds made with this update themselves at startup.
+        env:
+          HYPRLAYER_RELEASE_BUILD: "1"
         run: cargo build --release --target ${{ matrix.target }}
 
       - name: Rename binary

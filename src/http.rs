@@ -5,6 +5,7 @@
 //! out to `curl` — see `release.rs` for the release callers.
 
 use std::io::Read as _;
+use std::net::IpAddr;
 use std::path::Path;
 use std::time::Duration;
 
@@ -69,18 +70,55 @@ impl From<serde_json::Error> for HttpError {
     }
 }
 
-fn agent(timeout: Duration) -> ureq::Agent {
-    build_agent(timeout, true)
+fn agent(url: &str, timeout: Duration) -> ureq::Agent {
+    build_agent(url, timeout, true)
 }
 
-fn build_agent(timeout: Duration, follow_redirects: bool) -> ureq::Agent {
+fn build_agent(url: &str, timeout: Duration, follow_redirects: bool) -> ureq::Agent {
     let mut b = ureq::AgentBuilder::new()
         .timeout(timeout)
         .user_agent(concat!("hyprlayer-cli/", env!("CARGO_PKG_VERSION")));
     if !follow_redirects {
         b = b.redirects(0);
     }
+    if let Some(proxy) = proxy_for(url) {
+        b = b.proxy(proxy);
+    }
     b.build()
+}
+
+/// Chosen here because ureq's own lookup ignores NO_PROXY and would proxy loopback too.
+fn proxy_for(url: &str) -> Option<ureq::Proxy> {
+    let url = ureq::get(url).request_url().ok()?;
+    let host = url.host().trim_matches(['[', ']']);
+    let loopback = host.parse::<IpAddr>().is_ok_and(|ip| ip.is_loopback());
+    if loopback || host == "localhost" || skips_proxy(host) {
+        return None;
+    }
+    let named = match url.scheme() {
+        "https" => env_either_case("HTTPS_PROXY"),
+        _ => env_either_case("HTTP_PROXY"),
+    };
+    let proxy = named.or_else(|| env_either_case("ALL_PROXY"))?;
+    // ureq always leaves the lookup to a SOCKS5 proxy, which is what the `h` asks for.
+    ureq::Proxy::new(proxy.replacen("socks5h://", "socks5://", 1)).ok()
+}
+
+fn skips_proxy(host: &str) -> bool {
+    let list = env_either_case("NO_PROXY").unwrap_or_default();
+    list.split(',').map(str::trim).any(|entry| {
+        let domain = entry.trim_start_matches('.').to_ascii_lowercase();
+        entry == "*"
+            || host == domain
+            || (!domain.is_empty() && host.ends_with(&format!(".{domain}")))
+    })
+}
+
+fn env_either_case(name: &str) -> Option<String> {
+    [name.to_string(), name.to_lowercase()]
+        .iter()
+        .filter_map(|name| std::env::var(name).ok())
+        .find(|value| !value.is_empty())
 }
 
 #[allow(dead_code)]
@@ -90,7 +128,7 @@ pub fn get_json<T: DeserializeOwned>(url: &str, timeout: Duration) -> Result<T, 
 }
 
 pub fn get_text(url: &str, timeout: Duration) -> Result<String, HttpError> {
-    let resp = agent(timeout).get(url).call()?;
+    let resp = agent(url, timeout).get(url).call()?;
     Ok(resp.into_string()?)
 }
 
@@ -99,12 +137,12 @@ pub fn get_text(url: &str, timeout: Duration) -> Result<String, HttpError> {
 /// by our own infrastructure (e.g. the GitHub releases API), so a hostile or
 /// misconfigured source can't stream gigabytes into a `String`.
 pub fn get_text_capped(url: &str, timeout: Duration, max_bytes: u64) -> Result<String, HttpError> {
-    read_capped(agent(timeout).get(url).call()?, max_bytes)
+    read_capped(agent(url, timeout).get(url).call()?, max_bytes)
 }
 
 /// `get_text_capped` for api.github.com, telling its limit apart from other refusals.
 pub fn get_github_api(url: &str, timeout: Duration, max_bytes: u64) -> Result<String, HttpError> {
-    match agent(timeout).get(url).call() {
+    match agent(url, timeout).get(url).call() {
         Err(ureq::Error::Status(code @ (403 | 429), resp)) => Err(github_refusal(code, resp)),
         other => read_capped(other?, max_bytes),
     }
@@ -136,7 +174,7 @@ fn github_refusal(code: u16, resp: ureq::Response) -> HttpError {
 
 /// Where `url` redirects, without going there. `None` when it doesn't.
 pub fn redirect_target(url: &str, timeout: Duration) -> Result<Option<String>, HttpError> {
-    let resp = build_agent(timeout, false).head(url).call()?;
+    let resp = build_agent(url, timeout, false).head(url).call()?;
     let redirected = (300..400).contains(&resp.status());
     Ok(resp
         .header("location")
@@ -163,7 +201,7 @@ pub fn post_json<T: Serialize, R: DeserializeOwned>(
     body: &T,
     timeout: Duration,
 ) -> Result<R, HttpError> {
-    let resp = agent(timeout).post(url).send_json(body)?;
+    let resp = agent(url, timeout).post(url).send_json(body)?;
     let text = resp.into_string()?;
     Ok(serde_json::from_str(&text)?)
 }
@@ -178,7 +216,7 @@ pub fn post_json_no_response<T: Serialize>(
     body: &T,
     timeout: Duration,
 ) -> Result<u16, HttpError> {
-    let resp = build_agent(timeout, false).post(url).send_json(body)?;
+    let resp = build_agent(url, timeout, false).post(url).send_json(body)?;
     let status = resp.status();
     let _ = resp.into_string();
     Ok(status)
@@ -198,7 +236,7 @@ pub fn download_file_capped(
     timeout: Duration,
     max_bytes: Option<u64>,
 ) -> Result<(), HttpError> {
-    let resp = agent(timeout).get(url).call()?;
+    let resp = agent(url, timeout).get(url).call()?;
     if let Some(parent) = dest.parent() {
         std::fs::create_dir_all(parent)?;
     }
