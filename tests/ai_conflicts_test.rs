@@ -14,6 +14,8 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
+/// Ships two agents this binary's own version doesn't.
+const OTHER: &str = "0.0.2";
 
 struct Sandbox {
     _dir: tempfile::TempDir,
@@ -64,8 +66,31 @@ impl Sandbox {
         sandbox
     }
 
+    /// `downloaded`, plus `OTHER` and a file of theirs at each name only it ships.
+    fn with_conflicts_only_in_other() -> Self {
+        let sandbox = Self::downloaded();
+        sandbox.bundle_at(
+            OTHER,
+            "claude",
+            &[
+                ("agents/a.md", "other a\n"),
+                ("agents/c.md", "other c\n"),
+                ("agents/d.md", "other d\n"),
+                ("skills/commit/SKILL.md", "other commit\n"),
+            ],
+        );
+        sandbox.bundle_at(OTHER, "codex", &[("agents/a.toml", "name = \"other a\"\n")]);
+        sandbox.write(".claude/agents/c.md", "my c\n");
+        sandbox.write(".claude/agents/d.md", "my d\n");
+        sandbox
+    }
+
     fn bundle(&self, harness: &str, files: &[(&str, &str)]) {
-        let root = self.store().join(harness);
+        self.bundle_at(VERSION, harness, files);
+    }
+
+    fn bundle_at(&self, version: &str, harness: &str, files: &[(&str, &str)]) {
+        let root = self.config.join("agents").join(version).join(harness);
         let listed: Vec<_> = files
             .iter()
             .map(|(relative, body)| {
@@ -74,7 +99,7 @@ impl Sandbox {
             })
             .collect();
         let manifest = json!({
-            "version": VERSION,
+            "version": version,
             "harness": harness,
             "min_cli_version": "1.6.0",
             "files": listed,
@@ -155,6 +180,25 @@ impl Sandbox {
         let out = self.resolve(flags);
         assert!(out.status.success(), "{}", text(&out));
         serde_json::from_slice(&out.stdout).unwrap()
+    }
+
+    /// Runs the first command an error message quotes that starts like this.
+    fn follow(&self, printed: &str, start: &str, path: &str) -> Output {
+        let command = printed
+            .split('\'')
+            .find(|quoted| quoted.starts_with(start))
+            .unwrap_or_else(|| panic!("no {start:?} in {printed}"));
+        let path = self.str(path);
+        let args: Vec<&str> = command
+            .split(' ')
+            .skip(1)
+            .map(|word| if word == "<path>" { &path } else { word })
+            .collect();
+        self.ok(&args)
+    }
+
+    fn pin(&self) -> Value {
+        self.read_config()["agentsPinnedVersion"].clone()
     }
 
     /// Every entry below home: bytes, link targets and modification times.
@@ -1077,15 +1121,26 @@ fn a_forced_reinstall_leaves_unsettled_and_kept_paths_alone() {
         text(&first)
     );
     assert_eq!(folder(), before);
-    // The failed run pinned nothing, so pin by hand to judge against 1.6.5.
-    let mut config = sandbox.read_config();
-    config["agentsPinnedVersion"] = json!("1.6.5");
-    sandbox.write_config(config);
-    sandbox.resolved(&[
-        ("--keep", ".claude/agents/codebase-locator.md"),
-        ("--keep", ".claude/skills/commit"),
-        ("--keep", ".claude/skills/code_review"),
+    let kept = [
+        ".claude/agents/codebase-locator.md",
+        ".claude/skills/commit",
+        skill,
+    ]
+    .map(|path| sandbox.str(path));
+    let [locator, commit, review] = &kept;
+    sandbox.ok(&[
+        "ai",
+        "resolve",
+        "--version",
+        "1.6.5",
+        "--keep",
+        locator,
+        "--keep",
+        commit,
+        "--keep",
+        review,
     ]);
+    assert_eq!(sandbox.pin(), "1.6.5");
 
     // Our old installs' leftovers are swept, but never inside a kept folder.
     sandbox.write(
@@ -1107,5 +1162,261 @@ fn a_forced_reinstall_leaves_unsettled_and_kept_paths_alone() {
         sandbox.read(".claude/skills/commit/SKILL.md.hyprlayer-backup"),
         "my copy\n"
     );
+    assert_eq!(sandbox.status()["installed"], true);
+}
+
+/// What a failed command told the person.
+fn refused(out: &Output) -> String {
+    assert!(!out.status.success(), "{}", text(out));
+    String::from_utf8_lossy(&out.stderr).into_owned()
+}
+
+const REPLACE: &str = "hyprlayer ai resolve --replace <path>";
+const KEEP: &str = "hyprlayer ai resolve --keep <path>";
+
+#[test]
+fn following_the_advice_finishes_an_install_of_another_version() {
+    let sandbox = Sandbox::with_conflicts_only_in_other();
+    sandbox.ok(&["ai", "reinstall"]);
+
+    // Printed the way the pin is saved, without the tag's "v".
+    let advice = refused(&sandbox.run(&["ai", "reinstall", "--version", "v0.0.2"]));
+    assert_eq!(sandbox.pin(), Value::Null);
+
+    let before = sandbox.snapshot();
+    let status = sandbox.follow(&advice, "hyprlayer ai status", "");
+    let status = String::from_utf8_lossy(&status.stdout).into_owned();
+    assert_eq!(sandbox.snapshot(), before, "looking must not undo it");
+    for name in ["c.md", "d.md"] {
+        let path = sandbox.str(&format!(".claude/agents/{name}"));
+        assert!(status.contains(&path), "{status}");
+    }
+
+    let first = sandbox.follow(&status, REPLACE, ".claude/agents/c.md");
+    assert!(
+        text(&first).contains("1 conflicts left"),
+        "{}",
+        text(&first)
+    );
+    assert_eq!(sandbox.read(".claude/agents/c.md"), "other c\n");
+    assert_eq!(sandbox.pin(), Value::Null, "one conflict is still open");
+    assert_eq!(sandbox.read_config()["agentsInstalledVersion"], VERSION);
+
+    sandbox.follow(&advice, KEEP, ".claude/agents/d.md");
+
+    assert_eq!(sandbox.pin(), OTHER);
+    let status = sandbox.json(&["ai", "status", "--json"]);
+    assert_eq!(status["installed"], true, "{status}");
+    assert_eq!(status["assetsVersion"], OTHER);
+    assert_eq!(sandbox.read(".claude/agents/a.md"), "other a\n");
+    assert_eq!(sandbox.read(".claude/agents/c.md"), "other c\n");
+    assert_eq!(sandbox.read(".claude/agents/d.md"), "my d\n");
+}
+
+#[test]
+fn a_shared_path_is_linked_to_the_version_asked_for() {
+    let sandbox = Sandbox::with_conflicts_only_in_other();
+    for name in ["c.md", "d.md"] {
+        fs::remove_file(sandbox.path(".claude/agents").join(name)).unwrap();
+    }
+    sandbox.write(".claude/agents/a.md", "my a\n");
+
+    let advice = refused(&sandbox.run(&["ai", "reinstall", "--version", OTHER]));
+    sandbox.follow(&advice, REPLACE, ".claude/agents/a.md");
+
+    assert_eq!(sandbox.read(".claude/agents/a.md"), "other a\n");
+    assert_eq!(sandbox.pin(), OTHER);
+}
+
+#[test]
+fn following_the_advice_finishes_an_unpin() {
+    let sandbox = Sandbox::with_conflicts_only_in_other();
+    let mut config = sandbox.read_config();
+    config["agentsPinnedVersion"] = json!(OTHER);
+    sandbox.write_config(config);
+    for name in ["c.md", "d.md"] {
+        fs::remove_file(sandbox.path(".claude/agents").join(name)).unwrap();
+    }
+    sandbox.ok(&["ai", "reinstall"]);
+    // Shipped by this binary's version only.
+    sandbox.write(".claude/agents/b.md", "my b\n");
+    sandbox.write(".claude/skills/code_review/SKILL.md", "my review\n");
+
+    let advice = refused(&sandbox.run(&["ai", "reinstall", "--unpin"]));
+    assert_eq!(sandbox.pin(), OTHER);
+    let status = sandbox.follow(&advice, "hyprlayer ai status", "");
+    let status = String::from_utf8_lossy(&status.stdout).into_owned();
+    assert!(
+        status.contains(&sandbox.str(".claude/agents/b.md")),
+        "{status}"
+    );
+
+    sandbox.follow(&status, REPLACE, ".claude/agents/b.md");
+    assert_eq!(sandbox.pin(), OTHER, "one conflict is still open");
+    sandbox.follow(&advice, KEEP, ".claude/skills/code_review");
+
+    assert_eq!(sandbox.pin(), Value::Null);
+    assert_eq!(sandbox.read_config()["agentsInstalledVersion"], VERSION);
+    let status = sandbox.json(&["ai", "status", "--json"]);
+    assert_eq!(status["installed"], true, "{status}");
+    assert_eq!(sandbox.read(".claude/agents/b.md"), "our b\n");
+}
+
+#[test]
+fn a_startup_check_between_the_steps_loses_nothing() {
+    let sandbox = Sandbox::with_conflicts_only_in_other();
+    sandbox.ok(&["ai", "reinstall"]);
+    let version = ["--version", OTHER];
+    let resolve = |flag: &str, path: &str| {
+        let path = sandbox.str(path);
+        sandbox.ok(&[&["ai", "resolve", flag, path.as_str()][..], &version].concat());
+    };
+    // Any ordinary command puts the saved version back.
+    let startup = || {
+        sandbox.ok(&["ai", "status"]);
+        assert_eq!(sandbox.pin(), Value::Null);
+        assert_eq!(sandbox.read(".claude/agents/a.md"), "our a\n");
+        assert_eq!(sandbox.status()["installed"], true);
+    };
+
+    refused(&sandbox.run(&["ai", "reinstall", "--version", OTHER]));
+    startup();
+    resolve("--replace", ".claude/agents/c.md");
+    startup();
+    resolve("--keep", ".claude/agents/d.md");
+
+    assert_eq!(sandbox.pin(), OTHER);
+    sandbox.ok(&["ai", "status"]);
+    assert_eq!(sandbox.status()["installed"], true);
+    assert_eq!(sandbox.read(".claude/agents/c.md"), "other c\n");
+    assert_eq!(sandbox.read(".claude/agents/d.md"), "my d\n");
+    let [backup] = &sandbox.backups()[..] else {
+        panic!("{:?}", sandbox.backups());
+    };
+    let saved = fs::read_to_string(backup.join(".claude/agents/c.md")).unwrap();
+    assert_eq!(saved, "my c\n");
+}
+
+#[test]
+fn a_failed_resolve_of_another_version_leaves_no_pin() {
+    let sandbox = Sandbox::with_conflicts_only_in_other();
+    let paths = ["c.md", "d.md"].map(|name| sandbox.str(&format!(".claude/agents/{name}")));
+    let _locked = sandbox.break_last_folder();
+    let config = sandbox.read_config();
+
+    let out = sandbox.run(&[
+        "ai",
+        "resolve",
+        "--version",
+        OTHER,
+        "--replace",
+        &paths[0],
+        "--keep",
+        &paths[1],
+    ]);
+
+    assert!(refused(&out).contains(".codex/skills"), "{}", text(&out));
+    assert_eq!(sandbox.read_config(), config);
+    assert_eq!(sandbox.read(".claude/agents/c.md"), "my c\n");
+}
+
+#[test]
+fn json_for_another_version_still_reports_the_saved_pin() {
+    let sandbox = Sandbox::with_conflicts_only_in_other();
+    sandbox.ok(&["ai", "reinstall"]);
+    let plain = sandbox.status();
+
+    let asked = sandbox.json(&["ai", "status", "--json", "--version", OTHER]);
+
+    assert_eq!(plain["conflicts"], json!([]));
+    assert_eq!(asked["conflicts"].as_array().unwrap().len(), 2, "{asked}");
+    assert_eq!(asked["desiredVersion"], OTHER);
+    assert_eq!(asked["installed"], false);
+    assert_eq!(asked["pinnedVersion"], Value::Null);
+    assert_eq!(asked["assetsVersion"], VERSION);
+    let keys = |value: &Value| {
+        value
+            .as_object()
+            .unwrap()
+            .keys()
+            .cloned()
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(keys(&plain), keys(&asked));
+}
+
+#[test]
+fn a_version_that_is_not_downloaded_says_how_to_get_it() {
+    let sandbox = Sandbox::downloaded();
+    let path = sandbox.str(".claude/agents/a.md");
+    for args in [
+        &["ai", "status", "--version", "0.0.9"][..],
+        &["ai", "resolve", "--version", "0.0.9", "--keep", &path],
+    ] {
+        let error = refused(&sandbox.run(args));
+        assert!(
+            error.contains("'hyprlayer ai reinstall --version 0.0.9'"),
+            "{error}"
+        );
+    }
+}
+
+#[test]
+fn advice_for_another_config_file_names_it() {
+    let sandbox = Sandbox::with_conflicts_only_in_other();
+    fs::rename(
+        sandbox.config.join("config.json"),
+        sandbox.path("mine.json"),
+    )
+    .unwrap();
+    let file = sandbox.str("mine.json");
+
+    let args = [
+        "ai",
+        "reinstall",
+        "--version",
+        OTHER,
+        "--config-file",
+        &file,
+    ];
+    let advice = refused(&sandbox.run(&args));
+
+    let flags = format!("--version {OTHER} --config-file \"{file}\"");
+    for start in [
+        "hyprlayer ai status".to_string(),
+        REPLACE.to_string(),
+        KEEP.to_string(),
+    ] {
+        assert!(advice.contains(&format!("'{start} {flags}'")), "{advice}");
+    }
+}
+
+#[test]
+fn an_unreadable_entry_in_another_version_can_be_settled() {
+    let sandbox = Sandbox::with_conflicts_only_in_other();
+    fs::remove_file(sandbox.path(".claude/agents/d.md")).unwrap();
+    let _locked = Locked::unreadable(sandbox.path(".claude/agents/c.md"));
+
+    let advice = refused(&sandbox.run(&["ai", "reinstall", "--version", OTHER]));
+    assert!(advice.contains("Nothing was changed"), "{advice}");
+    sandbox.follow(&advice, KEEP, ".claude/agents/c.md");
+
+    assert_eq!(sandbox.pin(), OTHER);
+    assert_eq!(sandbox.status()["installed"], true);
+}
+
+#[test]
+#[ignore = "downloads the 1.6.5 bundle from GitHub"]
+fn an_unreadable_entry_met_by_a_download_can_be_settled() {
+    let sandbox = Sandbox::configured();
+    let path = ".claude/agents/codebase-locator.md";
+    sandbox.write(path, "my locator\n");
+    let _locked = Locked::unreadable(sandbox.path(path));
+
+    let advice = refused(&sandbox.run(&["ai", "reinstall", "--version", "1.6.5"]));
+    assert!(advice.contains("Nothing was changed"), "{advice}");
+    sandbox.follow(&advice, KEEP, path);
+
+    assert_eq!(sandbox.pin(), "1.6.5");
     assert_eq!(sandbox.status()["installed"], true);
 }

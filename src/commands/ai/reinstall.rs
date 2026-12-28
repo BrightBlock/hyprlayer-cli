@@ -1,6 +1,7 @@
 use anyhow::Result;
 
-use crate::cli::AiReinstallArgs;
+use crate::agents::{UnreadableEntry, settle_commands};
+use crate::cli::{AiReinstallArgs, AiStatusArgs, BundleChoiceArgs, ConfigArgs};
 use crate::commands::ai::{install_claude_hook_if_applicable, record_install};
 use crate::config::HyprlayerConfig;
 
@@ -12,27 +13,34 @@ pub fn reinstall(args: AiReinstallArgs) -> Result<()> {
         config,
     } = args;
     let config_path = config.path()?;
+    let choice = BundleChoiceArgs { version, unpin };
+    let flags = format!("{}{}", choice.version_flag()?, config_flag(&config));
 
     let mut hyprlayer_config = config.load_if_exists()?.unwrap_or_default();
 
-    apply_pin(&mut hyprlayer_config, version.as_deref(), unpin)?;
+    choice.apply_to(&mut hyprlayer_config)?;
 
     let desired_version = hyprlayer_config.desired_assets_version().to_string();
     let kept = crate::agents::prune_kept(&mut hyprlayer_config);
     let pinned = hyprlayer_config.agents_pinned_version.as_deref();
-    let sha = if force {
-        crate::agents::install_bundle_set(pinned, &kept, false)?.sha
-    } else {
-        match crate::agents::repair_bundle_set_links(&desired_version, &kept)? {
-            Some(_) => None,
-            None => crate::agents::install_bundle_set(pinned, &kept, false)?.sha,
+    let install = || -> Result<Option<String>> {
+        if !force && crate::agents::repair_bundle_set_links(&desired_version, &kept)?.is_some() {
+            return Ok(None);
         }
+        Ok(crate::agents::install_bundle_set(pinned, &kept, false)?.sha)
     };
+    let sha = install().map_err(|mut error| {
+        if let Some(entry) = error.downcast_mut::<UnreadableEntry>() {
+            entry.settle = settle_commands(&flags);
+        }
+        error
+    })?;
     if !crate::agents::bundle_set_is_installed(&desired_version, &kept) {
         anyhow::bail!(
             "Claude + Codex agent setup is incomplete because an existing path was left untouched. \
-             Run 'hyprlayer ai status' to list the conflicts, then settle each with \
-             'hyprlayer ai resolve' and retry 'hyprlayer ai reinstall'."
+             Run 'hyprlayer ai status{flags}' to list the conflicts, then settle each with {}. \
+             Settling the last one finishes the install.",
+            settle_commands(&flags)
         );
     }
     record_install(&mut hyprlayer_config, &config_path, sha)?;
@@ -42,11 +50,49 @@ pub fn reinstall(args: AiReinstallArgs) -> Result<()> {
     Ok(())
 }
 
+impl AiStatusArgs {
+    /// The startup repair would undo the install these flags ask about.
+    pub fn changes_nothing(&self) -> bool {
+        self.read_only || self.choice.is_given()
+    }
+}
+
+impl BundleChoiceArgs {
+    pub fn is_given(&self) -> bool {
+        self.unpin || self.version.is_some()
+    }
+
+    pub fn apply_to(&self, config: &mut HyprlayerConfig) -> Result<()> {
+        apply_pin(config, self.version.as_deref(), self.unpin)
+    }
+
+    fn version_flag(&self) -> Result<String> {
+        Ok(match &self.version {
+            Some(version) => format!(" --version {}", normalize_pin(version)?),
+            None if self.unpin => " --unpin".to_string(),
+            None => String::new(),
+        })
+    }
+
+    /// What the next command must repeat. Empty unless a version was asked for.
+    pub fn flags(&self, config: &ConfigArgs) -> Result<String> {
+        Ok(match self.is_given() {
+            true => format!("{}{}", self.version_flag()?, config_flag(config)),
+            false => String::new(),
+        })
+    }
+}
+
+fn config_flag(config: &ConfigArgs) -> String {
+    let file = config.config_file.as_ref();
+    file.map_or(String::new(), |file| format!(" --config-file \"{file}\""))
+}
+
 /// Apply `--version` / `--unpin` to the in-memory config, before the install
 /// reads `agents_pinned_version` to decide which bundle to fetch.
 ///
-/// Deliberately only in memory: `record_install` is what saves, and it only
-/// runs after a successful local repair or download. A pin this binary
+/// Deliberately only in memory: `record_install` or `resolve_conflicts` saves
+/// it, and only once that version is fully installed. A pin this binary
 /// refuses (`agents::verify_pin_is_supported`) or cannot obtain therefore
 /// leaves no trace on disk, rather than persisting a pin whose bundle was
 /// never installed and re-attempting it on every startup refresh.

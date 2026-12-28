@@ -718,6 +718,193 @@ fn status_json_lists_a_file_it_cannot_read_and_the_others() {
     );
 }
 
+const SHARED: &str = ".agents/skills";
+
+/// The older version, with a whole folder swapped for their own link into `version`.
+fn with_a_linked_folder(folder: &str, version: &str, stored: &str) -> Sandbox {
+    let sandbox = Sandbox::on_an_old_version(Kind::Symlink);
+    let live = sandbox.path(folder);
+    fs::remove_dir_all(&live).unwrap();
+    symlink(sandbox.store(version).join(stored), &live).unwrap();
+    sandbox
+}
+
+fn edited(sandbox: &Sandbox) -> serde_json::Value {
+    let out = sandbox.ok(&["ai", "status", "--json", "--read-only"]);
+    let status: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    status["edited"].clone()
+}
+
+#[test]
+fn status_json_lists_an_edit_below_a_linked_folder_once_with_every_reader() {
+    let entry = |sandbox: &Sandbox, live: &str, affects: &[&str]| serde_json::json!([{ "path": sandbox.path(live), "affects": affects }]);
+    let shared = ["codex", "opencode", "antigravity"];
+    let everyone = ["claude", "codex", "opencode", "antigravity"];
+    for keep in [false, true] {
+        // Only this folder reads the version it points to.
+        let alone = with_a_linked_folder(SHARED, OLD, "claude/skills");
+        let settle = |sandbox: &Sandbox| {
+            sandbox.run(&["ai", "reinstall"]);
+            if keep {
+                let path = sandbox.path(SHARED).display().to_string();
+                sandbox.ok(&["ai", "resolve", "--keep", &path]);
+            }
+        };
+        settle(&alone);
+        assert_eq!(edited(&alone), serde_json::json!([]));
+        alone.edit(".agents/skills/review/SKILL.md", "my review\n");
+        let listed = entry(&alone, ".agents/skills/review/SKILL.md", &shared);
+        assert_eq!(edited(&alone), listed, "keep: {keep}");
+
+        // The other folders link the same skill of the current version.
+        let current = with_a_linked_folder(SHARED, VERSION, "claude/skills");
+        settle(&current);
+        current.edit(".agents/skills/review/SKILL.md", "my review\n");
+        let listed = entry(&current, ".claude/skills/review/SKILL.md", &everyone);
+        assert_eq!(edited(&current), listed, "keep: {keep}");
+    }
+
+    let agents = with_a_linked_folder(".claude/agents", OLD, "claude/agents");
+    agents.edit(".claude/agents/a.md", "my a\n");
+    let listed = entry(&agents, ".claude/agents/a.md", &["claude"]);
+    assert_eq!(edited(&agents), listed);
+}
+
+#[test]
+fn replacing_a_linked_folder_saves_the_edits_only_it_reached() {
+    for backup in [true, false] {
+        let sandbox = with_a_linked_folder(SHARED, OLD, "claude/skills");
+        sandbox.run(&["ai", "reinstall"]);
+        sandbox.edit(".agents/skills/review/SKILL.md", "my review\n");
+        let path = sandbox.path(SHARED).display().to_string();
+        let mut args = vec!["ai", "resolve", "--json", "--replace", &path];
+        if !backup {
+            args.push("--no-backup");
+        }
+
+        let out = sandbox.ok(&args);
+
+        assert_eq!(saved_lines(&out).len(), 1, "{}", text(&out));
+        let saved: Vec<_> = files(&sandbox.backups())
+            .into_iter()
+            .filter(|(_, body)| body == "my review\n")
+            .map(|(path, _)| path)
+            .collect();
+        assert_eq!(saved.len(), 1, "{saved:?}");
+        assert!(saved[0].ends_with(".claude/skills/review/SKILL.md"));
+        assert_eq!(
+            sandbox.read(".agents/skills/review/SKILL.md"),
+            "new review\n"
+        );
+    }
+}
+
+#[test]
+fn replacing_a_linked_folder_leaves_a_live_edit_unsaved() {
+    let sandbox = with_a_linked_folder(SHARED, VERSION, "claude/skills");
+    sandbox.run(&["ai", "reinstall"]);
+    sandbox.edit(".agents/skills/review/notes.txt", "my notes\n");
+    let path = sandbox.path(SHARED).display().to_string();
+
+    let out = sandbox.ok(&["ai", "resolve", "--json", "--replace", &path]);
+
+    assert!(saved_lines(&out).is_empty(), "{}", text(&out));
+    assert_eq!(
+        sandbox.read(".agents/skills/review/notes.txt"),
+        "my notes\n"
+    );
+}
+
+#[test]
+fn an_edit_below_a_linked_folder_outlives_an_upgrade_a_reinstall_and_a_keep() {
+    for (version, live) in [
+        (OLD, ".agents/skills/review/SKILL.md"),
+        (VERSION, ".agents/skills/review/notes.txt"),
+    ] {
+        let sandbox = with_a_linked_folder(SHARED, version, "claude/skills");
+        sandbox.edit(live, "mine\n");
+        let path = sandbox.path(SHARED).display().to_string();
+
+        for args in [
+            &["ai", "reinstall"][..],
+            &["ai", "resolve", "--keep", &path],
+            &["ai", "reinstall"],
+            &["ai", "status"],
+        ] {
+            sandbox.run(args);
+            assert_eq!(sandbox.read(live), "mine\n", "{version} {args:?}");
+            assert_eq!(edited(&sandbox).as_array().unwrap().len(), 1);
+        }
+    }
+}
+
+/// An edited version can't be linked from until a reinstall has replaced it.
+#[test]
+fn resolving_a_linked_folder_of_an_edited_version_changes_nothing() {
+    let sandbox = with_a_linked_folder(SHARED, VERSION, "claude/skills");
+    sandbox.run(&["ai", "reinstall"]);
+    sandbox.edit(".agents/skills/review/SKILL.md", "mine\n");
+    let path = sandbox.path(SHARED).display().to_string();
+    let before = sandbox.state();
+
+    for flag in ["--keep", "--replace"] {
+        let out = sandbox.run(&["ai", "resolve", flag, &path]);
+        assert!(!out.status.success(), "{}", text(&out));
+        assert_eq!(sandbox.state(), before);
+    }
+}
+
+#[test]
+#[ignore = "downloads the 1.6.5 bundle from GitHub"]
+fn downloads_save_an_edit_below_a_linked_folder() {
+    let live = ".agents/skills/code_review/SKILL.md";
+    for force in [false, true] {
+        for keep in [false, true] {
+            let sandbox = Sandbox::on_an_old_version(Kind::Symlink);
+            let mut args = vec!["ai", "reinstall", "--version", "1.6.5"];
+            sandbox.ok(&[&args[..], &["--force"]].concat());
+            fs::remove_dir_all(sandbox.path(SHARED)).unwrap();
+            symlink(
+                sandbox.store("1.6.5").join("claude/skills"),
+                sandbox.path(SHARED),
+            )
+            .unwrap();
+            if keep {
+                let path = sandbox.path(SHARED).display().to_string();
+                sandbox.ok(&["ai", "resolve", "--keep", &path]);
+            }
+            sandbox.edit(live, "mine\n");
+            if force {
+                args.push("--force");
+            }
+
+            let out = sandbox.run(&args);
+
+            assert_eq!(saved_lines(&out).len(), 1, "{}", text(&out));
+            assert_eq!(
+                sandbox.saved(),
+                expect(&[(".claude/skills/code_review/SKILL.md", "mine\n")])
+            );
+            assert_ne!(sandbox.read(live), "mine\n");
+        }
+    }
+}
+
+#[test]
+#[ignore = "downloads the 1.6.5 bundle from GitHub"]
+fn a_forced_download_leaves_an_edit_below_a_folder_linked_to_an_older_version() {
+    let sandbox = with_a_linked_folder(SHARED, OLD, "claude/skills");
+    let live = ".agents/skills/review/SKILL.md";
+    sandbox.edit(live, "mine\n");
+
+    let out = sandbox.run(&["ai", "reinstall", "--force", "--version", "1.6.5"]);
+
+    // Not any failure: the download must have worked.
+    assert!(text(&out).contains("incomplete"), "{}", text(&out));
+    assert_eq!(sandbox.read(live), "mine\n");
+    assert_eq!(edited(&sandbox).as_array().unwrap().len(), 1);
+}
+
 /// Only a download replaces a version with a fresh copy of itself.
 #[test]
 #[ignore = "downloads the 1.6.5 and 1.6.4 bundles from GitHub"]
