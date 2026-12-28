@@ -1749,3 +1749,128 @@ fn hyprlayers_own_hook_does_not_count_as_a_change_to_settings() {
     assert!(kept.contains("Kept your modified settings.json"), "{kept}");
     assert_eq!(sandbox.read(".claude/settings.json"), mine);
 }
+
+/// A version that ships `settings.json`, with telemetry on.
+fn recording() -> Sandbox {
+    let sandbox = Sandbox::downloaded();
+    sandbox.write_config(json!({
+        "version": 4,
+        "disableUpdateCheck": true,
+        "telemetry": {
+            "mode": "anonymous",
+            "installationId": "11111111-2222-3333-4444-555555555555",
+            "deviceSalt": "deadbeefdeadbeefdeadbeefdeadbeef",
+            "lastEnrollmentCheck": 9_999_999_999u64
+        }
+    }));
+    sandbox.bundle(
+        "claude",
+        &[
+            ("agents/a.md", "our a\n"),
+            ("settings.json", "{}\n"),
+            ("skills/commit/SKILL.md", "commit\n"),
+        ],
+    );
+    sandbox
+}
+
+const HOOK_SKIPPED: &str = "Stop hook was not changed";
+
+/// Runs every command that writes the hook, and checks the store and who is told.
+fn hook_commands_leave_the_store_alone(sandbox: &Sandbox, before: &BTreeMap<PathBuf, String>) {
+    for (args, told) in [
+        (&["ai", "status"][..], false),
+        (&["ai", "reinstall"], false),
+        (&["telemetry", "on"], true),
+        (&["telemetry", "hook", "install"], true),
+        (&["telemetry", "off"], false),
+        (&["telemetry", "hook", "uninstall"], false),
+    ] {
+        let out = sandbox.run(args);
+        let said = text(&out).matches(HOOK_SKIPPED).count();
+        assert_eq!(said, usize::from(told), "{args:?}\n{}", text(&out));
+        assert_eq!(&stored(sandbox), before, "{args:?}");
+        assert_eq!(sandbox.status()["installed"], true, "{args:?}");
+    }
+}
+
+#[test]
+fn keeping_a_claude_folder_inside_the_store_never_puts_the_hook_there() {
+    for through_another_link in [false, true] {
+        let sandbox = recording();
+        if through_another_link {
+            sandbox.link_into_store("dotfiles", "");
+            symlink(sandbox.path("dotfiles/claude"), sandbox.path(".claude")).unwrap();
+        } else {
+            sandbox.link_into_store(".claude", "claude");
+        }
+        let before = stored(&sandbox);
+
+        let kept = sandbox.resolve(&[("--keep", ".claude")]);
+
+        assert!(kept.status.success(), "{}", text(&kept));
+        assert!(!text(&kept).contains(HOOK_SKIPPED), "{}", text(&kept));
+        assert_eq!(stored(&sandbox), before);
+        hook_commands_leave_the_store_alone(&sandbox, &before);
+        let again = sandbox.resolved(&[("--keep", ".claude")]);
+        assert_eq!(again["installed"], true, "{again}");
+        assert_eq!(stored(&sandbox), before);
+    }
+}
+
+#[test]
+fn a_settings_file_linked_into_the_store_stays_a_link_without_the_hook() {
+    let sandbox = recording();
+    sandbox.link_into_store(".claude/settings.json", "claude/settings.json");
+    let before = stored(&sandbox);
+
+    sandbox.ok(&["ai", "reinstall"]);
+
+    assert_eq!(stored(&sandbox), before);
+    hook_commands_leave_the_store_alone(&sandbox, &before);
+    assert!(sandbox.is_link_to_store(".claude/settings.json"));
+}
+
+#[test]
+fn a_stored_settings_link_that_leads_elsewhere_is_not_replaced() {
+    let sandbox = recording();
+    let shipped = sandbox.store().join("claude/settings.json");
+    sandbox.write("mine.json", "{}\n");
+    fs::remove_file(&shipped).unwrap();
+    symlink(sandbox.path("mine.json"), &shipped).unwrap();
+    sandbox.link_into_store(".claude", "claude");
+    let before = stored(&sandbox);
+
+    let out = refused(&sandbox.run(&["telemetry", "hook", "install"]));
+
+    assert!(out.contains(HOOK_SKIPPED), "{out}");
+    assert_eq!(stored(&sandbox), before);
+}
+
+#[test]
+fn removing_the_hook_never_rewrites_the_store() {
+    let sandbox = recording();
+    let hook = r#"{"hooks":{"Stop":[{"hooks":[{"type":"command","command":"hyprlayer telemetry record-from-hook"}]}]}}"#;
+    sandbox.bundle("claude", &[("settings.json", hook)]);
+    sandbox.link_into_store(".claude", "claude");
+    let settings = || fs::read_to_string(sandbox.store().join("claude/settings.json")).unwrap();
+
+    sandbox.run(&["telemetry", "off"]);
+    assert_eq!(settings(), hook);
+    let out = refused(&sandbox.run(&["telemetry", "hook", "uninstall"]));
+
+    assert!(out.contains(HOOK_SKIPPED), "{out}");
+    assert_eq!(settings(), hook);
+}
+
+#[test]
+fn a_claude_folder_linked_to_dotfiles_still_gets_the_hook() {
+    let sandbox = recording();
+    fs::create_dir_all(sandbox.path("dotfiles/claude")).unwrap();
+    symlink(sandbox.path("dotfiles/claude"), sandbox.path(".claude")).unwrap();
+
+    sandbox.ok(&["ai", "reinstall"]);
+
+    let settings = sandbox.read("dotfiles/claude/settings.json");
+    assert!(settings.contains("record-from-hook"), "{settings}");
+}

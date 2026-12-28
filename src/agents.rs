@@ -1397,6 +1397,17 @@ fn link_into_store(path: &Path, store_root: &Path) -> Option<(PathBuf, PathBuf)>
     Some((link.to_path_buf(), target))
 }
 
+/// The link through which writing `file` would change the store, if any.
+pub(crate) fn link_exposing_store(file: &Path) -> Option<PathBuf> {
+    let store_root = agent_store_root().ok()?;
+    // The folder too: a file that is a link is replaced, not followed.
+    [Some(file), file.parent()]
+        .into_iter()
+        .flatten()
+        .find_map(|path| link_into_store(path, &store_root))
+        .map(|(link, _)| link)
+}
+
 fn link_targets_exactly(link: &Path, target: &Path) -> bool {
     is_same_plain_file(link, target)
         || absolute_link_target(link).is_ok_and(|actual| actual == target)
