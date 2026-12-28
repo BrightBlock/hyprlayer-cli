@@ -113,6 +113,32 @@ impl GitRepo {
         Ok(diff.deltas().len() > 0)
     }
 
+    /// Whether a commit has the message `thoughts sync`, its hook or `init` writes.
+    pub fn has_sync_commit(&self) -> bool {
+        let Ok(mut commits) = self.repo.revwalk() else {
+            return false;
+        };
+        commits.push_head().is_ok()
+            && commits.map_while(Result::ok).any(|id| {
+                self.repo.find_commit(id).is_ok_and(|commit| {
+                    [
+                        "Sync thoughts - ",
+                        "Auto-sync with commit: ",
+                        "Initial thoughts repository setup",
+                    ]
+                    .iter()
+                    .any(|start| commit.message_bytes().starts_with(start.as_bytes()))
+                })
+            })
+    }
+
+    pub fn tracks_notes_in(&self, folder: &Path) -> Result<bool> {
+        let index = self.index()?;
+        Ok(index.iter().any(|entry| {
+            deletions::is_under(Path::new(&*String::from_utf8_lossy(&entry.path)), folder)
+        }))
+    }
+
     /// Stops if any of `folders` is gone together with the notes tracked in it.
     pub fn refuse_missing_folders(&self, folders: &[PathBuf]) -> Result<()> {
         let index = self.index()?;

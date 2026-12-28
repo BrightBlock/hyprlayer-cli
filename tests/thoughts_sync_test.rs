@@ -612,6 +612,22 @@ fn a_project_someone_else_emptied_does_not_block_later_syncs() {
     let names = tracked(&f, &f.remote);
     assert!(names.contains("later.md"), "{names}");
     assert!(!names.contains("otherproj/shared/a.md"), "{names}");
+
+    // Git dropped the emptied folder, so its link leads nowhere until init makes it again.
+    let message = stderr(&out);
+    assert!(message.contains("is out of date"), "{message}");
+    assert!(message.contains("`hyprlayer thoughts init`"), "{message}");
+    let args = "thoughts init --yes --directory myproj --config-file";
+    let args: Vec<_> = args
+        .split(' ')
+        .chain([f.config.to_str().unwrap()])
+        .collect();
+    let out = run_in(&f.profile, &f.code, &args);
+    assert!(out.status.success(), "{}", stderr(&out));
+    f.note("repos/myproj/shared/back.md", "back\n");
+    let out = f.sync();
+    assert!(!stderr(&out).contains("out of date"), "{}", stderr(&out));
+    assert!(f.code.join("thoughts/searchable/shared/back.md").exists());
 }
 
 /// Empty folders made by init would make the missing notes look deleted on purpose.

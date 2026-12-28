@@ -155,11 +155,15 @@ pub fn init(args: InitArgs) -> Result<()> {
         let repos_path = content_root.join(repos_dir);
         fs::create_dir_all(&repos_path)?;
 
-        let directory = kept
-            .and_then(|k| k.name)
-            .filter(|name| repos_path.join(name).is_dir())
-            .or(directory);
-        let name = select_or_create_directory(&repos_path, &current_repo, directory)?;
+        let before = &existing_profile.backend;
+        let same_notes = before.filesystem_content_root().as_ref() == Some(&content_root)
+            && before.filesystem_repos_dir() == Some(repos_dir);
+        let name = match kept.and_then(|k| k.name) {
+            Some(name) if repos_path.join(&name).is_dir() => name,
+            // Git drops the folder with its last note; the list would offer another project's.
+            Some(name) if same_notes && directory.is_none() => name,
+            _ => select_or_create_directory(&repos_path, &current_repo, directory)?,
+        };
         let user = &hyprlayer_config.thoughts_mut().user;
         refuse_missing_notes(&resolved.backend, &content_root, &name, user)?;
         name
