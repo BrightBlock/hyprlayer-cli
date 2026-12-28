@@ -1082,3 +1082,46 @@ fn the_skip_variable_leaves_agent_files_to_the_next_normal_command() {
     asked.run_with(&[(SKIP, "1")], &[], &["ai", "reinstall"]);
     assert_eq!(asked.read(".claude/agents/a.md"), "new a\n");
 }
+
+#[test]
+fn the_skip_variable_leaves_the_stop_hook_to_commands_that_ask_for_it() {
+    let skip = [("HYPRLAYER_SKIP_AGENT_CHECK", "1")];
+    let hook = "record-from-hook";
+    for settings in [None, Some("{\"mine\": true}\n")] {
+        for asks in [&["telemetry", "on"][..], &["ai", "reinstall"]] {
+            let sandbox = Sandbox::on_an_old_version(Kind::Symlink);
+            let config = serde_json::json!({
+                "version": 4,
+                "disableUpdateCheck": true,
+                "telemetry": {
+                    "mode": "anonymous",
+                    "installationId": "11111111-2222-3333-4444-555555555555",
+                    "deviceSalt": "deadbeefdeadbeefdeadbeefdeadbeef",
+                    "lastEnrollmentCheck": 9_999_999_999u64
+                }
+            });
+            write(&sandbox.config.join("config.json"), &config.to_string());
+            if let Some(body) = settings {
+                write(&sandbox.path(".claude/settings.json"), body);
+            }
+            let agent_files = || {
+                let mut all = sandbox.state();
+                // Telemetry still records the command itself.
+                all.retain(|path, _| !path.contains("hyprlayer/telemetry/"));
+                all
+            };
+            let before = agent_files();
+
+            let out = sandbox.run_with(&skip, &[], &["thoughts", "sync"]);
+
+            assert_eq!(agent_files(), before, "{}", text(&out));
+            for word in ["agent", "hook"] {
+                assert!(!text(&out).contains(word), "{}", text(&out));
+            }
+
+            let asked = sandbox.run_with(&skip, &[], asks);
+            assert!(asked.status.success(), "{}", text(&asked));
+            assert!(sandbox.read(".claude/settings.json").contains(hook));
+        }
+    }
+}
