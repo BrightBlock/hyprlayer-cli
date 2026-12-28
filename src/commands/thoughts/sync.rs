@@ -19,11 +19,20 @@ pub fn sync(args: SyncArgs) -> Result<()> {
     let effective = thoughts_config.effective_config_for(&current_repo_str);
 
     let notes_root = effective.backend.filesystem_content_root();
-    common::protect_existing_junctions(&current_repo, notes_root.as_deref());
+    let warning = common::protect_existing_junctions(&current_repo, notes_root.as_deref());
 
     let ctx = BackendContext::new(&current_repo, &effective);
     let backend = backends::for_kind(effective.backend.kind());
-    backend.sync(&ctx, message.as_deref())?;
+    let synced = backend.sync(&ctx, message.as_deref());
 
-    Ok(())
+    // The desktop app may show only the start, so an error goes first.
+    match (synced, warning) {
+        (Err(error), Some(warning)) => Err(anyhow::anyhow!("{error:#}\n{warning}")),
+        (synced, warning) => {
+            if let Some(warning) = warning {
+                eprintln!("{warning}");
+            }
+            synced
+        }
+    }
 }

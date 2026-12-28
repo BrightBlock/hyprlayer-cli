@@ -90,7 +90,7 @@ fn recursive_run_error(command: &str, root: &Path) -> anyhow::Error {
 pub enum ThoughtsDirState {
     /// An existing, empty git repo — scaffold the thoughts tree into it.
     CreateNew,
-    /// An existing git repo already laid out like a thoughts repo (repos/ + global/).
+    /// An existing git repo laid out like a thoughts repo (repos/ + global/), or a clone of one.
     AdoptHeuristic,
     /// Not a git repository. The git backend requires the thoughts location to
     /// be an existing repo (created or cloned by the user) — reject unless --force.
@@ -131,6 +131,10 @@ fn is_effectively_empty(root: &Path) -> bool {
     }
 }
 
+fn has_sync_commit(root: &Path) -> bool {
+    GitRepo::open(root).is_ok_and(|repo| repo.has_sync_commit())
+}
+
 /// Classify a candidate git thoughts root. The git backend requires the path to
 /// be an existing git repository: the user must create (`git init`) or clone it
 /// first, so we never silently turn an arbitrary folder into a repo.
@@ -138,7 +142,12 @@ pub fn classify_git_target(root: &Path, repos_dir: &str, global_dir: &str) -> Th
     if !GitRepo::is_repo(root) {
         return ThoughtsDirState::NotGitRepo;
     }
-    if root.join(repos_dir).is_dir() && root.join(global_dir).is_dir() {
+    let (repos, global) = (
+        root.join(repos_dir).is_dir(),
+        root.join(global_dir).is_dir(),
+    );
+    // Git leaves empty folders out of a clone, and a code repo can have one of the two.
+    if (repos && global) || ((repos || global) && has_sync_commit(root)) {
         return ThoughtsDirState::AdoptHeuristic;
     }
     if is_effectively_empty(root) {
@@ -170,7 +179,8 @@ pub fn guard_git_thoughts_root(
         )),
         ThoughtsDirState::Reject => Err(anyhow::anyhow!(
             "{} doesn't look like a hyprlayer thoughts directory: it's a git \
-             repository that isn't a thoughts repo (no `{}` and `{}` folders).\n\
+             repository that isn't a thoughts repo (no `{}` and `{}` folders, and \
+             no commit made by `hyprlayer thoughts sync`).\n\
              Point init at your thoughts repository, a new/empty repo, or re-run \
              with --force to use this directory anyway.",
             root.display(),

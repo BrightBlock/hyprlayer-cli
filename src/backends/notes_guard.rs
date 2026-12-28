@@ -214,52 +214,73 @@ impl CheckoutsAround {
     /// What to say about junctions that are staying; the wording is shared with the desktop app.
     fn warn(&self) -> Result<()> {
         // Without the lines no rule is to blame yet.
-        if !self.notes_excluded() {
-            return self.refuse();
+        let mut problems = if self.notes_excluded() {
+            self.rule_problems()
+        } else {
+            Vec::new()
+        };
+        if problems.is_empty() {
+            problems.extend(self.enclosed());
         }
+        problems.extend(self.unread());
+        if problems.is_empty() {
+            return Ok(());
+        }
+        bail!(problems.join("\n"))
+    }
+
+    fn rule_problems(&self) -> Vec<String> {
         let mut brought_back = Vec::new();
-        let mut unchecked = None;
+        let mut problems = Vec::new();
         for around in &self.checkouts {
             let top = without_verbatim_prefix(&around.top).display().to_string();
             match around.ignores_notes_once_removed() {
                 Ok(true) => {}
                 Ok(false) => brought_back.push(top),
-                Err(error) => unchecked = Some((top, error)),
+                Err(error) => problems.push(format!(
+                    "Couldn't check whether Git in {top} ignores this worktree's notes \
+                     ({error:#}). Once the worktree is removed, Git there could delete them. Put \
+                     the worktree outside that folder, or {TURN_ON_SYMLINKS}"
+                )),
             }
         }
         if !brought_back.is_empty() {
-            bail!(
+            let rule = format!(
                 "An ignore rule in {} brings this worktree's notes back. Once the worktree is \
                  removed, Git there can delete them. Remove that rule, put the worktree outside \
                  that folder, or {TURN_ON_SYMLINKS}",
                 brought_back.join(" and ")
             );
+            problems.insert(0, rule);
         }
-        if let Some((top, error)) = unchecked {
-            bail!(
-                "Couldn't check whether Git in {top} ignores this worktree's notes ({error:#}). \
-                 Once the worktree is removed, Git there could delete them. Put the worktree \
-                 outside that folder, or {TURN_ON_SYMLINKS}"
-            );
+        problems
+    }
+
+    fn refuse(&self) -> Result<()> {
+        match self.enclosed().or_else(|| self.unread()) {
+            Some(problem) => bail!(problem),
+            None => Ok(()),
         }
-        self.refuse()
     }
 
     /// The wording is shared with the desktop app.
-    fn refuse(&self) -> Result<()> {
-        if !self.checkouts.is_empty() {
-            bail!(
+    fn enclosed(&self) -> Option<String> {
+        (!self.checkouts.is_empty()).then(|| {
+            format!(
                 "This worktree is inside another Git checkout. Once it is removed, Git there can \
                  delete your notes. Put the worktree outside that folder, or {TURN_ON_SYMLINKS}"
-            );
-        }
-        if let Some(error) = &self.unread {
-            bail!(
+            )
+        })
+    }
+
+    /// The wording is shared with the desktop app.
+    fn unread(&self) -> Option<String> {
+        self.unread.as_ref().map(|error| {
+            format!(
                 "Couldn't tell whether this worktree is inside another Git checkout, where Git \
                  could delete your notes ({error:#}). Fix that, or {TURN_ON_SYMLINKS}"
-            );
-        }
-        Ok(())
+            )
+        })
     }
 }
 
@@ -360,22 +381,23 @@ fn is_linked_worktree(checkout: &Path) -> Result<bool> {
 
 /// `inside` is the way from a checkout's top folder to the worktree.
 fn exclude_line_for(inside: &Path) -> Result<String> {
-    let mut line = String::from("/");
+    let mut line = String::new();
     for part in inside.components() {
         let name = part
             .as_os_str()
             .to_str()
             .filter(|name| !name.contains(['\n', '\r']))
             .with_context(|| format!("{} can't be named in an ignore file", inside.display()))?;
+        line.push('/');
         for character in name.chars() {
             if matches!(character, '[' | '*' | '?' | '\\') {
                 line.push('\\');
             }
             line.push(character);
         }
-        line.push('/');
     }
-    Ok(line + "thoughts/")
+    line.push_str("/thoughts/");
+    Ok(line)
 }
 
 /// What is wrong with a checkout that has junctions, found without writing anything.
@@ -442,6 +464,11 @@ pub fn is_guard(thoughts_dir: &Path) -> bool {
         guard_state(thoughts_dir),
         Ok(Guard::Ready | Guard::Unfinished)
     )
+}
+
+/// Only a finished guard is surely Hyprlayer's; an unused repo may be one a person just made.
+pub fn is_finished_guard(thoughts_dir: &Path) -> bool {
+    matches!(guard_state(thoughts_dir), Ok(Guard::Ready))
 }
 
 /// The checkout whose guard repo holds `dir`; Git would take that guard for the code repo.
@@ -707,7 +734,8 @@ fn exclude_from_code_repo(code_repo: &Path) -> Result<()> {
     add_exclude_line(&exclude, EXCLUDE_LINE)
 }
 
-fn add_exclude_line(exclude: &Path, line: &str) -> Result<()> {
+/// Adds `line` to an ignore file unless it is there, and keeps everything else in the file.
+pub fn add_exclude_line(exclude: &Path, line: &str) -> Result<()> {
     append_exclude_line(exclude, line)
         .with_context(|| format!("Couldn't add `{line}` to {}", exclude.display()))
 }
@@ -818,5 +846,13 @@ pub fn keep_searchable(thoughts_dir: &Path) {
             "Left {} as it is. Searches may find no notes until it holds only `!*`.",
             ignore.display()
         );
+    }
+}
+
+/// Takes back what `keep_searchable` wrote, unless a person changed it.
+pub fn forget_searchable(thoughts_dir: &Path) {
+    let ignore = thoughts_dir.join("searchable").join(".ignore");
+    if fs::read_to_string(&ignore).is_ok_and(|text| text == SEARCH_IGNORE) {
+        let _ = fs::remove_file(&ignore);
     }
 }

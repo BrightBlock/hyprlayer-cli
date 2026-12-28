@@ -1,16 +1,33 @@
 use anyhow::{Context, Result};
 use git2::{Repository, Status, StatusOptions};
+use std::path::{Path, PathBuf};
+use std::process::Output;
 use std::time::UNIX_EPOCH;
 
 use crate::backends::notes_guard::git;
+use crate::deletions::{self, Change, Tracked};
+
+const SKIP_WORKTREE: u16 = git2::IndexEntryExtendedFlag::SKIP_WORKTREE.bits();
 
 pub struct GitRepo {
     repo: Repository,
-    path: std::path::PathBuf,
+    path: PathBuf,
+}
+
+/// What Git calls `text` as it is, and with the line endings it stores on Windows.
+pub fn blob_ids(text: &[u8]) -> Vec<String> {
+    let mut stored = text.to_vec();
+    let mut next = text.iter().skip(1);
+    stored.retain(|&byte| !(next.next() == Some(&b'\n') && byte == b'\r'));
+    [text, &stored]
+        .into_iter()
+        .filter_map(|text| git2::Oid::hash_object(git2::ObjectType::Blob, text).ok())
+        .map(|id| id.to_string())
+        .collect()
 }
 
 impl GitRepo {
-    pub fn open(path: &std::path::Path) -> Result<Self> {
+    pub fn open(path: &Path) -> Result<Self> {
         let repo = Repository::open(path)
             .with_context(|| format!("Failed to open git repository at {:?}", path))?;
         Ok(Self {
@@ -19,7 +36,7 @@ impl GitRepo {
         })
     }
 
-    pub fn init(path: &std::path::Path) -> Result<Self> {
+    pub fn init(path: &Path) -> Result<Self> {
         let repo = Repository::init(path)
             .with_context(|| format!("Failed to initialize git repository at {:?}", path))?;
         Ok(Self {
@@ -28,7 +45,7 @@ impl GitRepo {
         })
     }
 
-    pub fn is_repo(path: &std::path::Path) -> bool {
+    pub fn is_repo(path: &Path) -> bool {
         Repository::open(path).is_ok()
     }
 
@@ -70,16 +87,104 @@ impl GitRepo {
         Ok(!self.statuses()?.is_empty())
     }
 
-    pub fn add_all(&self) -> Result<()> {
-        let mut index = self.repo.index()?;
-        index.add_all(["*"].iter(), git2::IndexAddOption::DEFAULT, None)?;
+    /// Microsoft's Git makes sparse indexes by default, and libgit2 can't open them.
+    fn index(&self) -> Result<git2::Index> {
+        self.repo.index().map_err(|error| {
+            if !error.message().contains("'sdir'") {
+                return error.into();
+            }
+            // Not `sparse-checkout reapply`: it deletes ignored files outside the checkout.
+            anyhow::anyhow!(
+                "The notes repository in {} uses a sparse index, which Hyprlayer can't read, so \
+                 nothing was committed. Run `git config --worktree index.sparse false` there, then \
+                 `git update-index --force-write-index`, and try again.",
+                self.path.display()
+            )
+        })
+    }
+
+    /// Unlike `has_changes`, skips what a commit wouldn't hold, such as notes a sparse checkout omits.
+    pub fn has_staged_changes(&self) -> Result<bool> {
+        let index = self.index()?;
+        let head = self.repo.head().ok().map(|head| head.peel_to_tree());
+        let diff = self
+            .repo
+            .diff_tree_to_index(head.transpose()?.as_ref(), Some(&index), None)?;
+        Ok(diff.deltas().len() > 0)
+    }
+
+    /// Whether a commit has the message `thoughts sync`, its hook or `init` writes.
+    pub fn has_sync_commit(&self) -> bool {
+        let Ok(mut commits) = self.repo.revwalk() else {
+            return false;
+        };
+        commits.push_head().is_ok()
+            && commits.map_while(Result::ok).any(|id| {
+                self.repo.find_commit(id).is_ok_and(|commit| {
+                    [
+                        "Sync thoughts - ",
+                        "Auto-sync with commit: ",
+                        "Initial thoughts repository setup",
+                    ]
+                    .iter()
+                    .any(|start| commit.message_bytes().starts_with(start.as_bytes()))
+                })
+            })
+    }
+
+    pub fn tracks_notes_in(&self, folder: &Path) -> Result<bool> {
+        let index = self.index()?;
+        Ok(index.iter().any(|entry| {
+            deletions::is_under(Path::new(&*String::from_utf8_lossy(&entry.path)), folder)
+        }))
+    }
+
+    /// Stops if any of `folders` is gone together with the notes tracked in it.
+    pub fn refuse_missing_folders(&self, folders: &[PathBuf]) -> Result<()> {
+        let index = self.index()?;
+        let tracked: Vec<_> = index
+            .iter()
+            .filter(|entry| entry.flags_extended & SKIP_WORKTREE == 0)
+            .map(|entry| PathBuf::from(String::from_utf8_lossy(&entry.path).into_owned()))
+            .collect();
+        deletions::refuse_missing_folders(&self.path, folders, &tracked)
+    }
+
+    /// Leaves the index on disk alone if a note that may still exist would be dropped.
+    pub fn add_all(&self, linked: &[PathBuf]) -> Result<()> {
+        let mut index = self.index()?;
+        let left_out: Vec<_> = index
+            .iter()
+            .filter(|entry| entry.flags_extended & SKIP_WORKTREE != 0)
+            .collect();
+        let added = index.add_all(["*"].iter(), git2::IndexAddOption::DEFAULT, None);
+        if let Err(error) = added {
+            // Without Developer Mode, libgit2 fails on a tracked link that is now a junction.
+            let before = git2::Index::open(index.path().unwrap_or(Path::new("")))?;
+            deletions::refuse_junctions(&self.repo, &before, Tracked::Everything)?;
+            return Err(error).with_context(|| {
+                format!(
+                    "Git couldn't read everything in {}, so nothing was committed.",
+                    self.path.display()
+                )
+            });
+        }
+        // `add_all` takes notes a sparse checkout leaves off the disk for deleted ones.
+        for entry in left_out {
+            let path = String::from_utf8_lossy(&entry.path).into_owned();
+            if index.get_path(Path::new(&path), 0).is_none() {
+                index.add(&entry)?;
+            }
+        }
+        deletions::refuse_junctions(&self.repo, &index, Tracked::Links)?;
+        deletions::refuse_unproven(&self.repo, &index, linked)?;
         index.write()?;
         Ok(())
     }
 
     pub fn commit(&self, message: &str) -> Result<()> {
         let tree_id = {
-            let mut index = self.repo.index()?;
+            let mut index = self.index()?;
             index.write()?;
             index.write_tree()?
         };
@@ -136,11 +241,11 @@ impl GitRepo {
     /// Pull with rebase using git command (git2 doesn't support rebase well).
     /// A failed rebase is aborted, so the repository is never left mid-rebase.
     pub fn pull_rebase(&self) -> Result<()> {
-        let output = git(&self.path)
-            .args(["pull", "--rebase"])
-            .output()
-            .context("Failed to execute git pull --rebase")?;
-
+        let output = if cfg!(windows) {
+            self.pull_around_junctions()?
+        } else {
+            self.git_output(&["pull", "--rebase"])?
+        };
         if output.status.success() {
             return Ok(());
         }
@@ -164,6 +269,107 @@ impl GitRepo {
         }
 
         anyhow::bail!("git pull --rebase failed: {}", stderr);
+    }
+
+    /// `git pull --rebase` in steps, to stop before Git writes over or through a junction.
+    fn pull_around_junctions(&self) -> Result<Output> {
+        // Where this branch left a remote that was rewritten; only the reflog before the fetch knows.
+        let fork = self.git_output(&["merge-base", "--fork-point", "@{upstream}", "HEAD"])?;
+        let fork = String::from_utf8_lossy(&fork.stdout).trim().to_string();
+        let fetch = self.git_output(&["fetch"])?;
+        if !fetch.status.success() {
+            return Ok(fetch);
+        }
+        let theirs = self.fetched_commit()?;
+        let rewritten = !fork.is_empty() && !self.is_ancestor(&fork, &theirs)?;
+        let base = if rewritten { &fork } else { &theirs };
+        let top = self.repo.workdir().unwrap_or(&self.path);
+        let changes = self.changes_of_pull(base, &theirs)?;
+        deletions::refuse_pull_over_junctions(top, &changes)?;
+
+        // What `git pull --rebase` runs, on the commit just checked rather than a newer one.
+        let mut args = if self.is_ancestor("HEAD", &theirs)? {
+            vec!["merge", "--ff-only", &theirs]
+        } else {
+            vec!["rebase", "--onto", &theirs, base]
+        };
+        if self.pull_autostashes() {
+            args.insert(1, "--autostash");
+        }
+        self.git_output(&args)
+    }
+
+    fn git_output(&self, args: &[&str]) -> Result<Output> {
+        git(&self.path)
+            .args(args)
+            .output()
+            .with_context(|| format!("Failed to execute git {}", args.join(" ")))
+    }
+
+    fn is_ancestor(&self, old: &str, new: &str) -> Result<bool> {
+        let output = self.git_output(&["merge-base", "--is-ancestor", old, new])?;
+        Ok(output.status.success())
+    }
+
+    /// `git merge` doesn't read the settings `git pull --rebase` does.
+    fn pull_autostashes(&self) -> bool {
+        let config = self.repo.config();
+        config.is_ok_and(|config| {
+            ["pull.autostash", "rebase.autostash"]
+                .iter()
+                .find_map(|name| config.get_bool(name).ok())
+                .unwrap_or(false)
+        })
+    }
+
+    /// The commit `git pull` would take from the last fetch.
+    fn fetched_commit(&self) -> Result<String> {
+        let fetched = std::fs::read(self.repo.path().join("FETCH_HEAD"))
+            .context("git pull --rebase failed: FETCH_HEAD can't be read")?;
+        let fetched = String::from_utf8_lossy(&fetched);
+        let mut commits = fetched
+            .lines()
+            .filter_map(|line| line.split_once("\t\t").map(|(commit, _)| commit));
+        match (commits.next(), commits.next()) {
+            (Some(commit), None) => Ok(commit.to_string()),
+            (None, _) => anyhow::bail!(
+                "git pull --rebase failed: Your configuration specifies to merge with a branch \
+                 from the remote, but no such ref was fetched."
+            ),
+            _ => anyhow::bail!("git pull --rebase failed: Cannot rebase onto multiple branches."),
+        }
+    }
+
+    /// Replaying a local commit writes its paths too, even those a later one removes.
+    fn changes_of_pull(&self, base: &str, theirs: &str) -> Result<Vec<Change>> {
+        let raw = ["--raw", "-z", "--no-renames"];
+        let incoming = [&["diff-tree", "-r"], &raw[..], &["HEAD", theirs]].concat();
+        let replayed = format!("{base}..HEAD");
+        let log = ["-c", "log.showRoot=true", "log", "--format="];
+        let options = ["--no-merges", "--no-show-signature", &replayed];
+        let replayed = [&log[..], &raw, &options].concat();
+
+        let mut changes = Vec::new();
+        for args in [incoming, replayed] {
+            let output = self.git_output(&args)?;
+            if !output.status.success() {
+                anyhow::bail!(
+                    "Couldn't tell what the pull would change, so nothing was pulled. Git says: {}",
+                    String::from_utf8_lossy(&output.stderr).trim()
+                );
+            }
+            // Each path follows a field like `:100644 120000 <old> <new> T`.
+            let mut fields = output.stdout.split(|&byte| byte == 0);
+            while let (Some(modes), Some(path)) = (fields.next(), fields.next()) {
+                let mode = String::from_utf8_lossy(modes);
+                let mode = mode.split(' ').nth(1).unwrap_or_default();
+                changes.push(Change {
+                    path: PathBuf::from(String::from_utf8_lossy(path).into_owned()),
+                    writes_file: mode != "000000" && mode != "160000",
+                });
+            }
+        }
+        Ok(changes)
     }
 
     fn abort_rebase_in_progress(&self) -> Result<bool> {

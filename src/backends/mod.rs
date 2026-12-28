@@ -10,6 +10,7 @@ pub mod notes_guard;
 pub mod notion;
 pub mod obsidian;
 pub mod schema;
+pub mod search_copies;
 
 pub struct BackendContext<'a> {
     pub code_repo: &'a Path,

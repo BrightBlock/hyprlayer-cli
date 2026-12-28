@@ -105,7 +105,18 @@ pub fn init(args: InitArgs) -> Result<()> {
         backend,
         force,
     )? {
-        Rerun::Stop => return Ok(()),
+        Rerun::Stop(kept) => {
+            if let Some(name) = kept.name {
+                map_if_unmapped(
+                    &mut hyprlayer_config,
+                    &config_path,
+                    &current_repo,
+                    &name,
+                    &kept.profile,
+                )?;
+            }
+            return Ok(());
+        }
         Rerun::Fresh => None,
         Rerun::Retry(kept) => Some(kept),
     };
@@ -142,13 +153,20 @@ pub fn init(args: InitArgs) -> Result<()> {
 
         let repos_dir = resolved.backend.filesystem_repos_dir().unwrap_or("repos");
         let repos_path = content_root.join(repos_dir);
-        fs::create_dir_all(&repos_path)?;
 
-        let directory = kept
-            .and_then(|k| k.name)
-            .filter(|name| repos_path.join(name).is_dir())
-            .or(directory);
-        select_or_create_directory(&repos_path, &current_repo, directory)?
+        let before = &existing_profile.backend;
+        let same_notes = before.filesystem_content_root().as_ref() == Some(&content_root)
+            && before.filesystem_repos_dir() == Some(repos_dir);
+        let name = match kept.and_then(|k| k.name) {
+            Some(name) if repos_path.join(&name).is_dir() => name,
+            // Git drops the folder with its last note; the list would offer another project's.
+            Some(name) if same_notes && directory.is_none() => name,
+            _ => select_or_create_directory(&repos_path, &current_repo, directory)?,
+        };
+        let user = &hyprlayer_config.thoughts_mut().user;
+        refuse_missing_notes(&resolved.backend, &content_root, &name, user)?;
+        fs::create_dir_all(&repos_path)?;
+        name
     } else {
         let default_name = get_repo_name_from_path(&current_repo);
         let chosen = match directory {
@@ -323,6 +341,13 @@ fn init_non_interactive(
         let user = &hyprlayer_config.thoughts_mut().user;
         match thoughts_state(&current_repo, &resolved.backend, user, Some(&mapped_name))? {
             ThoughtsState::Finished if !force => {
+                map_if_unmapped(
+                    &mut hyprlayer_config,
+                    &config_path,
+                    &current_repo,
+                    &mapped_name,
+                    &profile,
+                )?;
                 print_already_configured();
                 return Ok(());
             }
@@ -335,6 +360,8 @@ fn init_non_interactive(
     if backend_kind.uses_filesystem() {
         let content_root = resolve_content_root(&resolved.backend, &current_repo, force)?;
         ensure_content_root(&content_root)?;
+        let user = &hyprlayer_config.thoughts_mut().user;
+        refuse_missing_notes(&resolved.backend, &content_root, &mapped_name, user)?;
 
         let repos_dir = resolved.backend.filesystem_repos_dir().unwrap_or("repos");
         let repos_path = content_root.join(repos_dir);
@@ -731,7 +758,7 @@ fn prompt_for_username(theme: &ColorfulTheme, existing_user: &str) -> Result<Str
 }
 
 /// The mapping a re-run keeps over what it was asked for.
-#[derive(Debug)]
+#[derive(Debug, Default)]
 struct Kept {
     name: Option<String>,
     profile: Option<String>,
@@ -797,11 +824,7 @@ fn thoughts_state(
     let current = match (
         backend.filesystem_content_root(),
         backend.filesystem_repos_dir(),
-        match backend {
-            BackendConfig::Git(g) => Some(g.global_dir.as_str()),
-            BackendConfig::Obsidian(o) => Some(o.global_dir.as_str()),
-            BackendConfig::Notion(_) | BackendConfig::Anytype(_) => None,
-        },
+        backend.filesystem_global_dir(),
         mapped_name,
     ) {
         (Some(root), Some(repos_dir), Some(global_dir), Some(mapped_name)) => {
@@ -841,7 +864,9 @@ fn swap_or_protect_junctions(
     if let Some(root) = &notes_root {
         common::swap_junctions_for_symlinks(current_repo, root);
     }
-    common::protect_existing_junctions(current_repo, notes_root.as_deref());
+    if let Some(warning) = common::protect_existing_junctions(current_repo, notes_root.as_deref()) {
+        eprintln!("{warning}");
+    }
 }
 
 fn print_already_configured() {
@@ -849,6 +874,23 @@ fn print_already_configured() {
         "{}",
         "Thoughts already configured for this repository, skipping.".bright_black()
     );
+}
+
+/// A renamed repo keeps working links but loses its mapping, which is kept by path.
+fn map_if_unmapped(
+    config: &mut HyprlayerConfig,
+    config_path: &Path,
+    current_repo: &Path,
+    name: &str,
+    profile: &Option<String>,
+) -> Result<()> {
+    let key = current_repo.display().to_string();
+    let mappings = &mut config.thoughts_mut().repo_mappings;
+    if mappings.contains_key(&key) {
+        return Ok(());
+    }
+    mappings.insert(key, RepoMapping::new(name, profile));
+    config.save(config_path)
 }
 
 /// A repo's own `thoughts/` is skipped, so the repo can still be added.
@@ -866,7 +908,7 @@ fn leave_foreign_thoughts(thoughts_dir: &Path, force: bool) -> Result<()> {
 }
 
 enum Rerun {
-    Stop,
+    Stop(Kept),
     Fresh,
     Retry(Kept),
 }
@@ -919,7 +961,7 @@ fn check_existing_setup(
     Ok(if reconfigure {
         Rerun::Fresh
     } else {
-        Rerun::Stop
+        Rerun::Stop(kept.unwrap_or_default())
     })
 }
 
@@ -972,6 +1014,28 @@ fn resolve_content_root(
         return Err(common::foreign_thoughts_error(&thoughts_dir));
     }
     Ok(root)
+}
+
+/// Empty folders in place of missing notes would make `sync` take them for deleted ones.
+fn refuse_missing_notes(
+    backend: &BackendConfig,
+    content_root: &Path,
+    project: &str,
+    user: &str,
+) -> Result<()> {
+    let BackendConfig::Git(git) = backend else {
+        return Ok(());
+    };
+    if !GitRepo::is_repo(content_root) {
+        return Ok(());
+    }
+    let project = Path::new(&git.repos_dir).join(project);
+    let folders = [
+        project.join(user),
+        project.join("shared"),
+        PathBuf::from(&git.global_dir),
+    ];
+    GitRepo::open(content_root)?.refuse_missing_folders(&folders)
 }
 
 fn ensure_content_root(content_root: &Path) -> Result<()> {
