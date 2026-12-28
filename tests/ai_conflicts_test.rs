@@ -192,7 +192,7 @@ impl Sandbox {
         let args: Vec<&str> = command
             .split(' ')
             .skip(1)
-            .map(|word| if word == "<path>" { &path } else { word })
+            .map(|word| if word == "\"<path>\"" { &path } else { word })
             .collect();
         self.ok(&args)
     }
@@ -471,10 +471,10 @@ fn the_terminal_names_each_open_conflict_and_how_to_settle_it() {
     assert!(lists(&open, &a), "{open}");
     assert!(others.iter().all(|path| lists(&open, path)), "{open}");
     assert!(
-        open.contains("hyprlayer ai resolve --replace <path>"),
+        open.contains("hyprlayer ai resolve --replace \"<path>\""),
         "{open}"
     );
-    assert!(open.contains("--keep <path>"), "{open}");
+    assert!(open.contains("--keep \"<path>\""), "{open}");
 
     sandbox.resolved(&[("--keep", ".claude/agents/a.md")]);
     let one_kept = status();
@@ -1171,8 +1171,8 @@ fn refused(out: &Output) -> String {
     String::from_utf8_lossy(&out.stderr).into_owned()
 }
 
-const REPLACE: &str = "hyprlayer ai resolve --replace <path>";
-const KEEP: &str = "hyprlayer ai resolve --keep <path>";
+const REPLACE: &str = "hyprlayer ai resolve --replace \"<path>\"";
+const KEEP: &str = "hyprlayer ai resolve --keep \"<path>\"";
 
 #[test]
 fn following_the_advice_finishes_an_install_of_another_version() {

@@ -2044,7 +2044,7 @@ fn plan_link_farm(
 /// Both ways to settle a conflict, with the flags the install was given.
 pub(crate) fn settle_commands(flags: &str) -> String {
     format!(
-        "'hyprlayer ai resolve --replace <path>{flags}' or 'hyprlayer ai resolve --keep <path>{flags}'"
+        "'hyprlayer ai resolve --replace \"<path>\"{flags}' or 'hyprlayer ai resolve --keep \"<path>\"{flags}'"
     )
 }
 
