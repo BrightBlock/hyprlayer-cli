@@ -2058,15 +2058,46 @@ fn plan_link_farm(
     })
 }
 
+/// Both ways to settle a conflict, with the flags the install was given.
+pub(crate) fn settle_commands(flags: &str) -> String {
+    format!(
+        "'hyprlayer ai resolve --replace <path>{flags}' or 'hyprlayer ai resolve --keep <path>{flags}'"
+    )
+}
+
+/// Typed so that `ai reinstall` can name the flags it was given.
+#[derive(Debug)]
+pub(crate) struct UnreadableEntry {
+    path: PathBuf,
+    reason: String,
+    pub settle: String,
+}
+
+impl std::error::Error for UnreadableEntry {}
+
+impl fmt::Display for UnreadableEntry {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "Nothing was changed, because Hyprlayer can't tell whether {} is yours: {}. \
+             Make it readable, or settle it with {}",
+            self.path.display(),
+            self.reason,
+            self.settle
+        )
+    }
+}
+
 /// Only status and resolve may work around an entry that can't be read.
 fn refuse_unreadable<'a>(plans: impl IntoIterator<Item = &'a FarmPlan>) -> Result<()> {
     let first = plans.into_iter().find_map(|plan| plan.unreadable.first());
     if let Some((path, error)) = first {
-        anyhow::bail!(
-            "Nothing was changed, because Hyprlayer can't tell whether {} is yours: {error:#}. \
-             Make it readable, or settle it with 'hyprlayer ai resolve'",
-            path.display()
-        );
+        return Err(UnreadableEntry {
+            path: path.clone(),
+            reason: format!("{error:#}"),
+            settle: "'hyprlayer ai resolve'".to_string(),
+        }
+        .into());
     }
     Ok(())
 }
@@ -2631,7 +2662,15 @@ fn install_claude_bundle_set_with_failure(
         &codex_agents,
         &codex_skills,
         &codex_native_skills,
-    ])?;
+    ])
+    .inspect_err(|_| {
+        // `ai resolve` can only judge a version that is in the store.
+        if let Some(staged) = &prepared.staged
+            && fs::symlink_metadata(&prepared.generation).is_err()
+        {
+            let _ = fs::rename(staged, &prepared.generation);
+        }
+    })?;
     let root_files = plan_claude_root_files(
         &prepared.claude_layout,
         claude_dest,
@@ -2660,10 +2699,10 @@ fn install_claude_bundle_set_with_failure(
         ];
         saved = edits::save_dropped_edits(
             store_root,
-            prepared
-                .staged
-                .is_some()
-                .then_some(prepared.generation.as_path()),
+            match prepared.staged {
+                Some(_) => std::slice::from_ref(&prepared.generation),
+                None => &[],
+            },
             plans,
             [&claude_known, &codex_known],
             &mut transaction,
@@ -3008,12 +3047,13 @@ impl LocalBundle {
 
     fn save_dropped_edits(
         &self,
+        replaced: &[PathBuf],
         plans: &[FarmPlan],
         transaction: &mut ActivationTransaction,
     ) -> Result<Option<String>> {
         edits::save_dropped_edits(
             &self.store_root,
-            None,
+            replaced,
             plans,
             [&self.claude_known, &self.codex_known],
             transaction,
@@ -3136,7 +3176,7 @@ pub(crate) fn repair_bundle_set_links(
     refuse_unreadable(&plans)?;
     let mut transaction = ActivationTransaction::default();
     let applied = bundle
-        .save_dropped_edits(&plans, &mut transaction)
+        .save_dropped_edits(&[], &plans, &mut transaction)
         .and_then(|saved| Ok((saved, apply_plans(&plans, &mut transaction)?)));
     let (saved, report) = match applied {
         Ok(success) => success,
@@ -3173,12 +3213,26 @@ pub(crate) struct Resolution {
     pub conflicts: Vec<Conflict>,
 }
 
+/// For a version asked for by flag: without it, no conflict can be found.
+pub(crate) fn require_downloaded(version: &str, flags: &str) -> Result<()> {
+    if LocalBundle::load(version)?.is_none() {
+        anyhow::bail!(
+            "Version {version} of the agent files is not downloaded, or was edited. \
+             Run 'hyprlayer ai reinstall{flags}' first."
+        );
+    }
+    Ok(())
+}
+
 /// All or nothing: the config save is inside the transaction.
+/// The `choice` is saved only once every conflict is settled.
 pub(crate) fn resolve_conflicts(
     config_path: &Path,
     replace: &[PathBuf],
     keep: &[PathBuf],
     backup: bool,
+    choice: &crate::cli::BundleChoiceArgs,
+    flags: &str,
 ) -> Result<(Resolution, crate::config::HyprlayerConfig)> {
     let _lock = acquire_bundle_lock()?;
     let mut config = if config_path.exists() {
@@ -3186,7 +3240,12 @@ pub(crate) fn resolve_conflicts(
     } else {
         crate::config::HyprlayerConfig::default()
     };
-    let version = config.desired_assets_version().to_string();
+    let mut chosen = config.clone();
+    choice.apply_to(&mut chosen)?;
+    let version = chosen.desired_assets_version().to_string();
+    if choice.is_given() {
+        require_downloaded(&version, flags)?;
+    }
     let mut kept = effective_kept(&config.agents_kept);
     let current = bundle_conflicts(&version, &kept);
     // Compared as written: resolving a link would name its target instead.
@@ -3197,7 +3256,7 @@ pub(crate) fn resolve_conflicts(
             .find(|path| path == wanted)
             .ok_or_else(|| {
                 anyhow::anyhow!(
-                    "{} is not a conflict. Run 'hyprlayer ai status --json' to list them.",
+                    "{} is not a conflict. Run 'hyprlayer ai status --json{flags}' to list them.",
                     wanted.display()
                 )
             })
@@ -3217,7 +3276,15 @@ pub(crate) fn resolve_conflicts(
     let mut transaction = ActivationTransaction::default();
     let mut saved = None;
     let applied = (|| -> Result<Vec<Replaced>> {
-        saved = bundle.save_dropped_edits(&bundle.plans(&kept)?, &mut transaction)?;
+        // A folder linked to the wanted version is relinked to the same files.
+        let wanted = store_version_dir(&bundle.store_root, &version)?;
+        let unlinked: Vec<PathBuf> = replace
+            .iter()
+            .filter_map(|path| store_target(path, &bundle.store_root))
+            .filter(|target| !target.starts_with(&wanted))
+            .collect();
+        let plans = bundle.plans(&kept)?;
+        saved = bundle.save_dropped_edits(&unlinked, &plans, &mut transaction)?;
         for path in &replace {
             transaction.remove_path(path)?;
         }
@@ -3246,6 +3313,7 @@ pub(crate) fn resolve_conflicts(
         }
         config.agents_kept = kept.iter().map(|path| path.display().to_string()).collect();
         if bundle_set_is_installed(&version, &kept) {
+            config.agents_pinned_version = chosen.agents_pinned_version.take();
             config.record_assets_version(&version);
         }
         config.save(config_path)?;
@@ -3273,8 +3341,11 @@ pub(crate) fn resolve_conflicts(
     Ok((resolution, config))
 }
 
-pub(crate) fn bundle_set_status_json(config: &crate::config::HyprlayerConfig) -> serde_json::Value {
-    let desired = config.desired_assets_version();
+/// Judged against `desired`, which can be a version that isn't saved.
+pub(crate) fn bundle_set_status_json(
+    config: &crate::config::HyprlayerConfig,
+    desired: &str,
+) -> serde_json::Value {
     let kept = effective_kept(&config.agents_kept);
     let health = bundle_set_health(desired, &kept);
     let claude_healthy = health[0] && health[1];
@@ -3354,16 +3425,15 @@ fn only_unreadable_over_ssh(version: &str, kept: &BTreeSet<PathBuf>) -> bool {
 /// The normal case is just the installed version. Target and CLI versions are
 /// implementation details until they differ, while a pin remains worth naming
 /// even when it currently matches the CLI because it will survive an upgrade.
-fn bundle_version_summary(config: &crate::config::HyprlayerConfig) -> String {
+fn bundle_version_summary(config: &crate::config::HyprlayerConfig, target: &str) -> String {
     let installed = config
         .agents_installed_version
         .as_deref()
         .unwrap_or("unknown");
-    let target = config.desired_assets_version();
     let cli = env!("CARGO_PKG_VERSION");
     let mut notes = Vec::new();
 
-    if config.agents_pinned_version.is_some() {
+    if config.agents_pinned_version.as_deref() == Some(target) {
         if installed == target {
             notes.push("pinned".to_string());
         } else {
@@ -3383,10 +3453,13 @@ fn bundle_version_summary(config: &crate::config::HyprlayerConfig) -> String {
     }
 }
 
-pub(crate) fn print_bundle_set_status(config: &crate::config::HyprlayerConfig) {
+pub(crate) fn print_bundle_set_status(
+    config: &crate::config::HyprlayerConfig,
+    desired: &str,
+    flags: &str,
+) {
     use colored::Colorize;
 
-    let desired = config.desired_assets_version();
     let kept = effective_kept(&config.agents_kept);
     let status = if bundle_set_is_installed(desired, &kept) {
         "installed".green()
@@ -3396,7 +3469,10 @@ pub(crate) fn print_bundle_set_status(config: &crate::config::HyprlayerConfig) {
         "needs repair".red()
     };
     println!("  Status: {status}");
-    println!("  Version: {}", bundle_version_summary(config).cyan());
+    println!(
+        "  Version: {}",
+        bundle_version_summary(config, desired).cyan()
+    );
     println!("  Claude Code: {}", AgentTool::Claude.dest_display().cyan());
     println!("  Codex: {}", format!("~{SEP}.codex{SEP}").cyan());
     let mut open = bundle_conflicts(desired, &kept);
@@ -3406,9 +3482,7 @@ pub(crate) fn print_bundle_set_status(config: &crate::config::HyprlayerConfig) {
         for conflict in &open {
             println!("    {}", conflict.path);
         }
-        println!(
-            "  Settle each with 'hyprlayer ai resolve --replace <path>' or 'hyprlayer ai resolve --keep <path>'."
-        );
+        println!("  Settle each with {}.", settle_commands(flags));
     }
     let edited = edits::edited_in_place();
     if !edited.is_empty() {
@@ -6288,7 +6362,10 @@ mod tests {
 
     #[test]
     fn bundle_set_status_json_has_the_paired_platform_contract() {
-        let value = bundle_set_status_json(&crate::config::HyprlayerConfig::default());
+        let value = bundle_set_status_json(
+            &crate::config::HyprlayerConfig::default(),
+            env!("CARGO_PKG_VERSION"),
+        );
         assert_eq!(value["agentTool"], "Claude + Codex");
         assert!(value["installed"].is_boolean());
         assert!(value["location"].is_string());
@@ -6311,7 +6388,10 @@ mod tests {
             ..Default::default()
         };
 
-        assert_eq!(bundle_version_summary(&config), env!("CARGO_PKG_VERSION"));
+        assert_eq!(
+            bundle_version_summary(&config, config.desired_assets_version()),
+            env!("CARGO_PKG_VERSION")
+        );
     }
 
     #[test]
@@ -6322,7 +6402,7 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(
-            bundle_version_summary(&pinned),
+            bundle_version_summary(&pinned, "1.5.9"),
             format!("1.5.9 (pinned; CLI {})", env!("CARGO_PKG_VERSION"))
         );
 
@@ -6331,7 +6411,7 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(
-            bundle_version_summary(&stale),
+            bundle_version_summary(&stale, env!("CARGO_PKG_VERSION")),
             format!("1.5.9 (target {})", env!("CARGO_PKG_VERSION"))
         );
     }
