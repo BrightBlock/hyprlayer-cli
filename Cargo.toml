@@ -18,6 +18,10 @@ shellexpand = "3.0"
 chrono-humanize = "0.1"
 chrono = "0.4"
 ureq = { version = "2", default-features = false, features = ["json", "tls", "socks-proxy"] }
+# TLS at ureq's own versions, with `ring` only: `aws-lc-rs` would complicate cross-builds.
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+rustls-native-certs = "0.8"
+webpki-roots = "0.26"
 uuid = { version = "1", features = ["v4"] }
 getrandom = "0.2"
 sha2 = "0.10"
@@ -49,7 +53,15 @@ toml = "1.1"
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
 
+[target.'cfg(all(unix, not(target_os = "macos")))'.dependencies]
+openssl-probe = "0.2"
+
+[target.'cfg(target_os = "macos")'.dependencies]
+security-framework = "3"
+
 [target.'cfg(windows)'.dependencies]
+# Reads the Root certificate store.
+schannel = "0.1"
 # Deletes the old binary after an update, once this process has exited.
 self-replace = "1.5"
 # Safe wrapper that enables ANSI rendering in the Windows console and reports via
@@ -70,3 +82,4 @@ windows-sys = { version = "0.61", features = [
 ] }
 
 [dev-dependencies]
+rcgen = { version = "0.14", default-features = false, features = ["ring", "pem"] }

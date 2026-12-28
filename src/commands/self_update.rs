@@ -82,6 +82,10 @@ fn report_update_status(method: InstallMethod, force: bool) -> Result<()> {
 fn latest_update_info(method: InstallMethod, force: bool) -> Result<Option<UpdateInfo>> {
     let current = env!("CARGO_PKG_VERSION").to_string();
     let latest = version_source::latest_available_for(&method).map_err(|e| {
+        // The server answered, so advice about the connection or proxy would mislead.
+        if e.is_refused_certificate() {
+            return anyhow!("Could not reach GitHub to look for a new version: {e}");
+        }
         anyhow!(
             "Could not reach GitHub to look for a new version ({e}). \
              Check your connection and try again. Behind a proxy, set HTTPS_PROXY."

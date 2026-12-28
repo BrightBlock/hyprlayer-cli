@@ -16,6 +16,7 @@ mod paths;
 mod release;
 mod secure_fs;
 mod telemetry;
+mod tls;
 mod version;
 mod version_source;
 
