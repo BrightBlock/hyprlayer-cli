@@ -84,7 +84,7 @@ hyprlayer ai status --json --read-only
 
 Plain `ai status` runs the startup checks first, which can download and link the
 agent files. `--read-only` writes nothing at all. With
-`HYPRLAYER_SKIP_AGENT_CHECK=1` set, a command's startup check leaves the agent files alone.
+`HYPRLAYER_SKIP_AGENT_CHECK=1` set, startup leaves the agent files and the Stop hook alone.
 
 Besides `platforms`, the JSON lists `providers`: `claude`, `codex`, `opencode`
 and `antigravity`, each `linked` when every folder it reads is healthy.

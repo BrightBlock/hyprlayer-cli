@@ -64,7 +64,7 @@ fn main() -> Result<()> {
             config_path.as_deref(),
             cli.allows_background_flush(),
             cli.allows_agent_provision() && !skip_agents,
-            cli.allows_hook_repair(),
+            cli.allows_hook_repair() && !skip_agents,
         );
     }
 
