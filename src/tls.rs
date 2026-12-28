@@ -6,6 +6,12 @@ use std::time::{Duration, Instant};
 
 use rustls::pki_types::CertificateDer;
 use rustls::{ClientConfig, RootCertStore};
+use x509_parser::prelude::{FromDer, X509Certificate, X509Version};
+
+#[cfg(target_os = "macos")]
+mod macos;
+#[cfg(target_os = "macos")]
+use macos::trusted_certs as system_certs;
 
 const CERT_FILE: &str = "SSL_CERT_FILE";
 const CERT_DIR: &str = "SSL_CERT_DIR";
@@ -86,7 +92,8 @@ fn load() -> Trust {
         if is_file {
             unusable_file = result.as_ref().err().cloned();
         }
-        roots.add_parsable_certificates(result.unwrap_or_default());
+        let certs = result.unwrap_or_default().into_iter();
+        roots.add_parsable_certificates(certs.filter(is_authority));
     }
 
     let config =
@@ -99,6 +106,23 @@ fn load() -> Trust {
         config: Arc::new(config),
         unusable_file,
     }
+}
+
+/// Whether a certificate may vouch for TLS servers; rustls takes any root it is given as able to.
+fn is_authority(cert: &CertificateDer<'_>) -> bool {
+    let Ok((_, cert)) = X509Certificate::from_der(cert) else {
+        return false;
+    };
+    // Version 1 can't say it is an authority, and self-made server certificates often use it.
+    cert.version() == X509Version::V3
+        && cert.is_ca()
+        && cert.validity().is_valid()
+        && cert
+            .key_usage()
+            .is_ok_and(|usage| usage.is_none_or(|usage| usage.value.key_cert_sign()))
+        && cert
+            .extended_key_usage()
+            .is_ok_and(|usage| usage.is_none_or(|usage| usage.value.any || usage.value.server_auth))
 }
 
 fn cert_file() -> Option<std::path::PathBuf> {
@@ -144,52 +168,38 @@ fn read_cert_file(path: &Path) -> Loaded {
     if usable == 0 {
         return Err("it holds no certificate in PEM format".into());
     }
+    if !certs.iter().any(is_authority) {
+        return Err("none of its certificates is a valid certificate authority".into());
+    }
     Ok(certs)
 }
 
-/// Keychain certificates trusted for TLS; a user's setting overrides an admin's, then Apple's.
-#[cfg(target_os = "macos")]
-fn system_certs() -> Vec<CertificateDer<'static>> {
-    use security_framework::trust_settings::{Domain, TrustSettings, TrustSettingsForCertificate};
-    use std::collections::HashMap;
-
-    let mut trusted = HashMap::new();
-    for domain in [Domain::User, Domain::Admin, Domain::System] {
-        let settings = TrustSettings::new(domain);
-        let Ok(certs) = settings.iter() else {
-            continue;
-        };
-        for cert in certs {
-            // No setting for TLS means "trust"; one that can't be read doesn't.
-            let trust = matches!(
-                settings.tls_trust_settings_for_certificate(&cert),
-                Ok(None
-                    | Some(
-                        TrustSettingsForCertificate::TrustRoot
-                            | TrustSettingsForCertificate::TrustAsRoot
-                    ))
-            );
-            trusted.entry(cert.to_der()).or_insert(trust);
-        }
-    }
-    trusted
-        .into_iter()
-        .filter(|(_, trust)| *trust)
-        .map(|(der, _)| CertificateDer::from(der))
-        .collect()
-}
-
-/// The current user's Root store, which includes the machine's and group policy's.
+/// The current user's Root store, which includes the machine's, less what either distrusts.
 #[cfg(windows)]
 fn system_certs() -> Vec<CertificateDer<'static>> {
     use schannel::cert_context::ValidUses;
+    use schannel::cert_store::{CertStore, CertStoreBuilder};
+    use std::collections::HashSet;
     const SERVER_AUTH: &str = "1.3.6.1.5.5.7.3.1";
 
-    let Ok(store) = schannel::cert_store::CertStore::open_current_user("ROOT") else {
+    // Read-only, or Windows refuses the machine's store to anyone but an administrator.
+    let mut read_only = CertStoreBuilder::new();
+    read_only.read_only();
+    let (Ok(store), Ok(user), Ok(machine)) = (
+        CertStore::open_current_user("ROOT"),
+        read_only.open_current_user("Disallowed"),
+        read_only.open_local_machine("Disallowed"),
+    ) else {
         return Vec::new();
     };
+    let distrusted: HashSet<Vec<u8>> = user
+        .certs()
+        .chain(machine.certs())
+        .map(|cert| cert.to_der().to_vec())
+        .collect();
     store
         .certs()
+        .filter(|cert| !distrusted.contains(cert.to_der()))
         .filter(|cert| cert.is_time_valid().unwrap_or(false))
         .filter(|cert| match cert.valid_uses() {
             Ok(ValidUses::All) => true,

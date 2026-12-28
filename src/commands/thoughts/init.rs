@@ -154,7 +154,6 @@ pub fn init(args: InitArgs) -> Result<()> {
 
         let repos_dir = resolved.backend.filesystem_repos_dir().unwrap_or("repos");
         let repos_path = content_root.join(repos_dir);
-        fs::create_dir_all(&repos_path)?;
 
         let before = &existing_profile.backend;
         let same_notes = before.filesystem_content_root().as_ref() == Some(&content_root)
@@ -167,6 +166,7 @@ pub fn init(args: InitArgs) -> Result<()> {
         };
         let user = &hyprlayer_config.thoughts_mut().user;
         refuse_missing_notes(&resolved.backend, &content_root, &name, user)?;
+        fs::create_dir_all(&repos_path)?;
         name
     } else {
         let default_name = get_repo_name_from_path(&current_repo);
