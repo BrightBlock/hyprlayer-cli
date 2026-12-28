@@ -758,6 +758,7 @@ fn sync_keeps_the_search_copies_when_the_notes_cannot_be_read() {
         let out = sync_ok(&f);
         assert_eq!(read(&copy), "code shared\n");
         assert!(stderr(&out).contains("Couldn't read"), "{}", stderr(&out));
+        assert!(!stderr(&out).contains("thoughts init"), "{}", stderr(&out));
     }
 }
 
@@ -1036,4 +1037,93 @@ fn a_persons_link_never_makes_their_file_in_searchable_a_copy() {
         }
     }
     assert!(lost.is_empty(), "{lost:#?}");
+}
+
+/// Leaves `f` as a second computer: a fresh clone of the notes, a new code repo and a new config.
+fn move_to_second_computer(f: &Fixture, config: &str) {
+    for name in ["thoughts", "code"] {
+        let old = f.profile.join(format!("first-{name}"));
+        std::fs::rename(f.profile.join(name), old).unwrap();
+    }
+    let args = ["clone", "--quiet", "first-thoughts", "thoughts"];
+    git(&f.profile, &f.profile, &args);
+    git(&f.profile, &f.profile, &["init", "--quiet", "code"]);
+    std::fs::write(&f.config, config).unwrap();
+}
+
+/// Ways this could fail: a clone is refused because Git left out the other folder, whoever wrote
+/// the notes and whatever the folders are called; a code repo with a folder of the same name is
+/// taken over; empty folders appear where Git tracks notes, so the next sync deletes them.
+#[test]
+fn a_clone_of_the_notes_is_accepted_when_git_left_out_an_empty_folder() {
+    for (repos, global, note) in [
+        ("repos", "global", "repos/app/shared/plan.md"),
+        ("repos", "global", "repos/other/alice/plan.md"),
+        ("repos", "global", "global/shared/plan.md"),
+        ("projects", "everyone", "projects/app/shared/plan.md"),
+        ("projects", "everyone", "everyone/shared/plan.md"),
+    ] {
+        let f = fixture();
+        let config = read(&f.config)
+            .replace("\"repos\"", &format!("\"{repos}\""))
+            .replace("\"global\"", &format!("\"{global}\""));
+        std::fs::write(&f.config, &config).unwrap();
+        f.init_ok("app", &[]);
+        write(&f.profile.join("thoughts").join(note), "plan\n");
+        sync_ok(&f);
+        move_to_second_computer(&f, &config);
+        let clone = f.profile.join("thoughts");
+        assert!(!(clone.join(repos).exists() && clone.join(global).exists()));
+
+        let out = f.init("app", &[]);
+        assert!(out.status.success(), "{note}: {}", stderr(&out));
+        assert!(clone.join(repos).join("app").join("shared").is_dir());
+        assert!(clone.join(global).join("shared").is_dir());
+        let out = sync_ok(&f);
+        assert!(!stderr(&out).contains("out of date"), "{}", stderr(&out));
+        assert_eq!(read(&clone.join(note)).trim_end(), "plan");
+    }
+}
+
+#[test]
+fn a_clone_missing_a_folder_of_tracked_notes_is_refused() {
+    for (gone, project) in [("repos", "app"), ("repos", "new"), ("global", "app")] {
+        let f = fixture();
+        let config = read(&f.config);
+        f.init_ok("app", &[]);
+        for note in ["repos/app/shared/plan.md", "global/shared/plan.md"] {
+            write(&f.profile.join("thoughts").join(note), "plan\n");
+        }
+        sync_ok(&f);
+        move_to_second_computer(&f, &config);
+        let folder = f.profile.join("thoughts").join(gone);
+        std::fs::rename(&folder, f.profile.join("aside")).unwrap();
+
+        let out = f.init(project, &[]);
+        assert!(!out.status.success(), "{gone}, {project}: init went on");
+        assert!(stderr(&out).contains("are missing"), "{}", stderr(&out));
+        assert!(!folder.exists(), "{gone}, {project}");
+    }
+}
+
+#[test]
+fn a_code_repo_with_a_folder_of_the_same_name_is_refused() {
+    for files in [
+        ["src/main.rs", "repos/web/shared/api.ts"],
+        ["README.md", "repos/web/shared/api.ts"],
+        ["README.md", "global/shared/main.tf"],
+    ] {
+        let f = fixture();
+        let repo = f.profile.join("thoughts");
+        for file in files {
+            write(&repo.join(file), "code\n");
+        }
+        git(&f.profile, &repo, &["add", "--all"]);
+        git(&f.profile, &repo, &["commit", "--quiet", "-m", "Add code"]);
+
+        let out = f.init("app", &[]);
+        assert!(!out.status.success(), "{files:?}: init went on");
+        assert!(stderr(&out).contains("doesn't look like"), "{files:?}");
+        assert!(!(repo.join("repos").exists() && repo.join("global").exists()));
+    }
 }

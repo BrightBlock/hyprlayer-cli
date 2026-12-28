@@ -1,6 +1,7 @@
 use anyhow::Result;
 use colored::Colorize;
 use std::fs;
+use std::io;
 use std::path::{Path, PathBuf};
 
 use super::common::{FilesystemDirs, NotesRoot};
@@ -69,7 +70,8 @@ impl ThoughtsBackend for GitBackend {
         }
 
         // After the commit, so an error that stops it is the first thing shown.
-        let refreshed = refresh_search_copies(ctx).unwrap_or_else(|e| Some(format!("{e:#}")));
+        let refreshed = refresh_search_copies(ctx, &git_repo, &expanded_repo)
+            .unwrap_or_else(|e| Some(format!("{e:#}")));
         if let Some(problem) = refreshed {
             eprintln!(
                 "{}",
@@ -207,7 +209,11 @@ fn linked_folders(ctx: &BackendContext, thoughts_dir: &Path, root: &Path) -> Vec
 }
 
 /// Says why, if the copies had to stay; the notes themselves can still be synced then.
-fn refresh_search_copies(ctx: &BackendContext) -> Result<Option<String>> {
+fn refresh_search_copies(
+    ctx: &BackendContext,
+    git_repo: &GitRepo,
+    root: &Path,
+) -> Result<Option<String>> {
     let thoughts_dir = ctx.code_repo.join("thoughts");
     if !fs::symlink_metadata(&thoughts_dir)?.is_dir() {
         return Ok(Some("`thoughts/` itself is a link or a file.".to_string()));
@@ -225,7 +231,24 @@ fn refresh_search_copies(ctx: &BackendContext) -> Result<Option<String>> {
         }
         match fs::canonicalize(&link) {
             Err(error) => {
-                return Ok(Some(format!("Couldn't read {}: {error}", link.display())));
+                // Git drops a folder with its last note, for example when a pull deletes it.
+                let emptied = error.kind() == io::ErrorKind::NotFound
+                    && common::stored_target(&link)
+                        .and_then(|target| search_copies::path_inside(&target, root))
+                        .is_some_and(|folder| {
+                            git_repo
+                                .tracks_notes_in(&folder)
+                                .is_ok_and(|tracks| !tracks)
+                        });
+                return Ok(Some(if emptied {
+                    format!(
+                        "The folder {} leads to is gone, and Git tracks no notes in it. Run \
+                         `hyprlayer thoughts init` in this repository to fix it.",
+                        link.display()
+                    )
+                } else {
+                    format!("Couldn't read {}: {error}", link.display())
+                }));
             }
             Ok(real) if !area.contains(&real) => {
                 return Ok(Some(format!(

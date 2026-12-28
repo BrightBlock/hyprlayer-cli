@@ -318,7 +318,7 @@ fn holds_nothing(folder: &Path) -> bool {
 }
 
 /// Ignores case, because a folder that is gone can't be asked how it was spelled.
-fn is_under(note: &Path, folder: &Path) -> bool {
+pub fn is_under(note: &Path, folder: &Path) -> bool {
     let lower = |path: &Path| PathBuf::from(path.to_string_lossy().to_lowercase());
     lower(note).starts_with(lower(folder))
 }
