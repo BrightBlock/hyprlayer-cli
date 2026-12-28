@@ -222,7 +222,23 @@ pub struct AiStatusArgs {
     #[arg(long, help = "Change nothing: no setup, update check or download")]
     pub read_only: bool,
     #[command(flatten)]
+    pub choice: BundleChoiceArgs,
+    #[command(flatten)]
     pub config: ConfigArgs,
+}
+
+/// The install a conflict stopped, named by the flags `ai reinstall` was given.
+#[derive(Debug, Args)]
+pub struct BundleChoiceArgs {
+    #[arg(
+        long,
+        value_name = "VERSION",
+        conflicts_with = "unpin",
+        help = "For the conflicts of 'ai reinstall --version VERSION'"
+    )]
+    pub version: Option<String>,
+    #[arg(long, help = "For the conflicts of 'ai reinstall --unpin'")]
+    pub unpin: bool,
 }
 
 #[derive(Debug, Args)]
@@ -240,6 +256,8 @@ pub struct AiResolveArgs {
     pub no_backup: bool,
     #[arg(long, help = "Output as JSON")]
     pub json: bool,
+    #[command(flatten)]
+    pub choice: BundleChoiceArgs,
     #[command(flatten)]
     pub config: ConfigArgs,
 }

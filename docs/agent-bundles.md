@@ -106,7 +106,9 @@ folder, or `[]`:
 folders share is listed once, with all their readers. A file that can't be read
 is listed too, since it can't be proven unchanged. Ask with `--read-only`:
 without it, the startup checks may already have saved and replaced the edit, and
-the list is then empty. See [Your edits are kept](#your-edits-are-kept).
+the list is then empty. If a whole folder such as `~/.agents/skills` is your own
+link into the store, edits below it are listed too. See
+[Your edits are kept](#your-edits-are-kept).
 
 A healthy junction that Windows refuses to follow over ssh is judged by its
 stored target, so it still counts as linked.
@@ -129,6 +131,20 @@ the path in `agentsKept`: it counts as healthy and updates leave it alone until
 the file is gone or you replace it. Every choice in one call is applied, or
 none.
 
+An `ai reinstall --version X` or `--unpin` that meets a conflict saves no pin
+change, so `ai status` and `ai resolve` still mean the saved version. Give them
+the same flag to mean the one you asked for; the error prints the commands:
+
+```bash
+hyprlayer ai status --version X
+hyprlayer ai resolve --replace <path> --version X
+```
+
+`ai status` changes nothing when given either flag. `ai resolve` saves the pin,
+or clears it, only once that version is fully installed. Until then, the startup
+check of most other commands links the saved version again. Nothing is lost: X
+stays downloaded, and your next `ai resolve` with the flag links it again.
+
 ## Your edits are kept
 
 **Editing an installed file in place is not a lasting change.** The edit is
@@ -144,6 +160,9 @@ To keep a change for good, put the saved file in an agent or skill with a new
 name. Hyprlayer never touches those. Copy files, not an installed agent or skill
 itself: that can be a link, and a copied link is still Hyprlayer's and is
 removed. For a whole skill, `cp -RL` copies the files.
+
+Replacing your own link to an older version's folder saves the edits below it
+too, even with `--no-backup`.
 
 If a backup can't be made, nothing is changed: `ai reinstall` stops with the
 reason, while a startup check warns and lets your command run. A failed download

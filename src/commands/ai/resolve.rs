@@ -11,6 +11,7 @@ pub fn resolve(args: AiResolveArgs) -> Result<()> {
         keep,
         no_backup,
         json,
+        choice,
         config,
     } = args;
     let paths = |given: Vec<String>| given.iter().map(|p| expand_path(p)).collect::<Vec<_>>();
@@ -19,6 +20,8 @@ pub fn resolve(args: AiResolveArgs) -> Result<()> {
         &paths(replace),
         &paths(keep),
         !no_backup,
+        &choice,
+        &choice.flags(&config)?,
     )?;
     if resolution.installed {
         install_claude_hook_if_applicable(&config);

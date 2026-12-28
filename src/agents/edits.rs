@@ -136,20 +136,20 @@ pub(super) fn store_edits(
     Ok(edits)
 }
 
-/// Every edit that `plans`, or replacing the generation at `replaced`, takes out of use.
+/// Every edit at the `replaced` store paths, or that `plans` take out of use.
 fn dropped_edits<'a>(
     store_root: &Path,
-    replaced: Option<&Path>,
+    replaced: &[PathBuf],
     plans: impl IntoIterator<Item = &'a FarmPlan>,
     known: [&KnownDigests; 2],
 ) -> Result<Vec<StoreEdit>> {
-    let mut dropped: BTreeSet<PathBuf> = replaced.map(Path::to_path_buf).into_iter().collect();
+    let mut dropped: BTreeSet<PathBuf> = replaced.iter().cloned().collect();
     for plan in plans.into_iter().filter(|plan| plan.active) {
         for change in &plan.changes {
             let (FarmChange::Link { live, .. } | FarmChange::Remove { live, .. }) = change;
             dropped.extend(
                 store_target(live, store_root)
-                    .filter(|target| !replaced.is_some_and(|root| target.starts_with(root))),
+                    .filter(|target| !replaced.iter().any(|root| target.starts_with(root))),
             );
         }
     }
@@ -223,7 +223,7 @@ fn same_content(a: &Path, b: &Path) -> bool {
 /// Must be the first step of `transaction`, so that failing here changes nothing.
 pub(super) fn save_dropped_edits<'a>(
     store_root: &Path,
-    replaced: Option<&Path>,
+    replaced: &[PathBuf],
     plans: impl IntoIterator<Item = &'a FarmPlan>,
     known: [&KnownDigests; 2],
     transaction: &mut ActivationTransaction,
@@ -315,8 +315,17 @@ pub(super) fn edited_in_place() -> Vec<Edited> {
     // By store path: three folders share each skill.
     let mut found: BTreeMap<PathBuf, (PathBuf, BTreeSet<&str>)> = BTreeMap::new();
     for (root, (_, affects)) in roots.iter().zip(FARM_READERS) {
-        for entry in fs::read_dir(root).into_iter().flatten().flatten() {
-            let live = entry.path();
+        // Their own link into the store: what it holds are plain folders.
+        let entries = match store_target(root, &store_root) {
+            Some(_) => vec![root.clone()],
+            None => fs::read_dir(root)
+                .into_iter()
+                .flatten()
+                .flatten()
+                .map(|entry| entry.path())
+                .collect(),
+        };
+        for live in entries {
             let Some(target) = store_target(&live, &store_root) else {
                 continue;
             };
