@@ -1388,6 +1388,12 @@ fn a_renamed_repo_cannot_lead_off_github() {
 
 /// Runs install.ps1 against `github`, or `None` where there is no PowerShell.
 fn install_script(github: &GitHub, case: &str) -> Option<(tempfile::TempDir, Run)> {
+    let (dir, home) = isolated_dirs();
+    install_script_in(github, case, &home, "").map(|run| (dir, run))
+}
+
+/// `answer` is what the person types at the reinstall prompt.
+fn install_script_in(github: &GitHub, case: &str, home: &Path, answer: &str) -> Option<Run> {
     let shell = std::env::var("HYPRLAYER_TEST_POWERSHELL")
         .unwrap_or_else(|_| if cfg!(windows) { "powershell" } else { "pwsh" }.into());
     let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("install.ps1");
@@ -1397,22 +1403,18 @@ fn install_script(github: &GitHub, case: &str) -> Option<(tempfile::TempDir, Run
     let script = script
         .replace("https://api.github.com", &format!("{}/api", here(github)))
         .replace("https://github.com", &here(github));
-    let (dir, home) = isolated_dirs();
     let path = home.join("install.ps1");
+    let typed = home.join("typed");
+    std::fs::write(&typed, format!("{answer}\n")).unwrap();
     std::fs::write(&path, script).unwrap();
     let mut cmd = Command::new(shell);
-    isolate(&mut cmd, &home);
+    isolate(&mut cmd, home);
     for var in PROXY_VARS {
         cmd.env_remove(var).env_remove(var.to_lowercase());
     }
-    cmd.args([
-        "-NoProfile",
-        "-NonInteractive",
-        "-ExecutionPolicy",
-        "Bypass",
-    ])
-    .arg("-File")
-    .arg(&path);
+    cmd.args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-File"])
+        .arg(&path)
+        .stdin(std::fs::File::open(&typed).unwrap());
     let Ok(out) = cmd.output() else {
         eprintln!("skipping: no PowerShell here");
         return None;
@@ -1433,7 +1435,7 @@ fn install_script(github: &GitHub, case: &str) -> Option<(tempfile::TempDir, Run
         run.stderr
     );
     std::fs::write(dir_out.join(format!("install-{case}.txt")), transcript).unwrap();
-    Some((dir, run))
+    Some(run)
 }
 
 const WINDOWS_BINARY: &str = "hyprlayer-x86_64-pc-windows-msvc.exe";
@@ -1520,6 +1522,100 @@ fn the_install_script_refuses_what_it_cannot_verify() {
             "{case}: {requests:?}"
         );
     }
+}
+
+/// An older install with a person's own files around it, and the paths and contents of them all.
+fn older_install() -> (tempfile::TempDir, PathBuf, Vec<(PathBuf, &'static str)>) {
+    let (dir, home) = isolated_dirs();
+    let root = home.join(".hyprlayer");
+    std::fs::create_dir_all(root.join("bin")).unwrap();
+    std::fs::create_dir(root.join("notes")).unwrap();
+    let files = vec![
+        (root.join("bin").join("hyprlayer.exe"), "old binary"),
+        (
+            root.join("bin").join("hyprlayer.install-method"),
+            "windows-installer",
+        ),
+        (root.join("my-notes.txt"), "mine"),
+        (root.join("notes").join("today.md"), "mine"),
+        (root.join("bin").join("my-tool.cmd"), "mine"),
+    ];
+    for (path, contents) in &files {
+        std::fs::write(path, contents).unwrap();
+    }
+    (dir, home, files)
+}
+
+/// Every one of `files` as it was, and nothing new in `bin`.
+#[track_caller]
+fn assert_untouched(home: &Path, files: &[(PathBuf, &str)], case: &str) {
+    for (path, contents) in files {
+        let now = std::fs::read_to_string(path).unwrap_or_default();
+        assert_eq!(&now, contents, "{case}: {}", path.display());
+    }
+    let bin = std::fs::read_dir(home.join(".hyprlayer").join("bin")).unwrap();
+    assert_eq!(bin.count(), 3, "{case}");
+}
+
+fn windows_release_with_checksums() -> GitHub {
+    let github = windows_release();
+    let body = sums([(WINDOWS_BINARY, NEW_BINARY)]);
+    github.asset("99.0.0", "SHA256SUMS", reply(200, body));
+    github
+}
+
+#[test]
+fn the_install_script_keeps_a_persons_own_files_when_reinstalling() {
+    let github = windows_release_with_checksums();
+    let (_dir, home, files) = older_install();
+    let Some(run) = install_script_in(&github, "again", &home, "y") else {
+        return;
+    };
+    assert!(run.ok, "{}\n{}", run.stdout, run.stderr);
+    assert_eq!(std::fs::read(&files[0].0).unwrap(), NEW_BINARY);
+    std::fs::write(&files[0].0, files[0].1).unwrap();
+    assert_untouched(&home, &files, "reinstalled");
+}
+
+#[test]
+fn the_install_script_changes_nothing_when_it_does_not_finish() {
+    for (case, answer, status, body) in [
+        ("declined", "n", 200, sums([(WINDOWS_BINARY, NEW_BINARY)])),
+        (
+            "bad checksum",
+            "y",
+            200,
+            sums([(WINDOWS_BINARY, b"other".as_slice())]),
+        ),
+        ("server error", "y", 500, String::new()),
+    ] {
+        let github = windows_release();
+        github.asset("99.0.0", "SHA256SUMS", reply(status, body));
+        let (_dir, home, files) = older_install();
+        let Some(run) = install_script_in(&github, &format!("kept {case}"), &home, answer) else {
+            return;
+        };
+        assert_eq!(run.ok, answer == "n", "{case}: {}", run.stdout);
+        assert_untouched(&home, &files, case);
+    }
+}
+
+#[cfg(windows)]
+#[test]
+fn the_install_script_keeps_a_binary_that_is_in_use() {
+    use std::os::windows::fs::OpenOptionsExt;
+    const FILE_SHARE_READ: u32 = 1;
+    let github = windows_release_with_checksums();
+    let (_dir, home, files) = older_install();
+    let held = std::fs::File::options()
+        .read(true)
+        .share_mode(FILE_SHARE_READ)
+        .open(&files[0].0)
+        .unwrap();
+    let run = install_script_in(&github, "kept in use", &home, "y").unwrap();
+    drop(held);
+    assert!(!run.ok, "{}", run.stdout);
+    assert_untouched(&home, &files, "in use");
 }
 
 // --- release.yml -----------------------------------------------------------
