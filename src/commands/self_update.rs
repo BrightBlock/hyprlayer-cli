@@ -43,8 +43,8 @@ pub fn run(args: SelfUpdateArgs) -> Result<()> {
         InstallMethod::Scoop => {
             dispatch_pm(version_source::SCOOP, &["update", "hyprlayer"])?;
             eprintln!(
-                "If Scoop skipped hyprlayer because it is running, \
-                 close it and run `scoop update hyprlayer`."
+                "If Scoop skipped hyprlayer because it is running, close it and run:\n    \
+                 scoop update hyprlayer"
             );
             Ok(())
         }
@@ -87,13 +87,13 @@ fn latest_update_info(method: InstallMethod, force: bool) -> Result<Option<Updat
             return anyhow!("Could not reach GitHub to look for a new version: {e}");
         }
         anyhow!(
-            "Could not reach GitHub to look for a new version ({e}). \
+            "Could not reach GitHub to look for a new version: {e}\n\n\
              Check your connection and try again. Behind a proxy, set HTTPS_PROXY."
         )
     })?;
     let latest = latest.ok_or_else(|| {
         anyhow!(
-            "Unable to determine the latest installable version for this install method ({method:?}). \
+            "Unable to determine the latest installable version for this install method ({method:?}).\n\
              The release source may be unreachable, or the package manager may not yet have this package."
         )
     })?;
@@ -161,8 +161,9 @@ fn dispatch_aur() -> Result<()> {
         }
     }
     bail!(
-        "No AUR helper found (looked for `paru`, `yay`). \
-         Install via your AUR helper: `<helper> -S hyprlayer-bin`."
+        "No AUR helper found (looked for `paru`, `yay`).\n\n\
+         Install it with your AUR helper:\n    \
+         <helper> -S hyprlayer-bin"
     );
 }
 
@@ -180,7 +181,7 @@ fn which(program: &str) -> Option<PathBuf> {
 fn direct_update(info: &UpdateInfo, quiet: bool) -> Result<()> {
     let target = target_triple().ok_or_else(|| {
         anyhow!(
-            "No precompiled binary is published for this target. \
+            "No precompiled binary is published for this target.\n\
              Build from source: https://github.com/{}",
             agents::REPO
         )
@@ -339,7 +340,7 @@ fn swap(staged: &Path, exe: &Path, shown: &Path) -> Result<()> {
     // Checked while the old binary is still in place, because waiting later would leave none.
     wait_until_movable(staged).with_context(|| {
         format!(
-            "Nothing changed: the new version of `{}` is locked, perhaps by a virus scanner. \
+            "Nothing changed: the new version of `{}` is locked, perhaps by a virus scanner.\n\
              Try again in a few minutes",
             shown.display()
         )
@@ -350,7 +351,7 @@ fn swap(staged: &Path, exe: &Path, shown: &Path) -> Result<()> {
     if let Err(e) = std::fs::rename(exe, &backup) {
         if e.raw_os_error() == Some(ERROR_SHARING_VIOLATION) {
             bail!(
-                "Nothing changed: `{}` is in use by another program. \
+                "Nothing changed: `{}` is in use by another program.\n\
                  Close other hyprlayer programs and try again.",
                 shown.display()
             );
@@ -367,14 +368,14 @@ fn swap(staged: &Path, exe: &Path, shown: &Path) -> Result<()> {
         return match restore(&backup, exe) {
             Ok(()) => Err(replace_err).with_context(|| {
                 format!(
-                    "Nothing changed: could not move the new version into `{}`, so the old one was put back. \
+                    "Nothing changed: could not move the new version into `{}`, so the old one was put back.\n\
                      Close other hyprlayer programs and try again",
                     shown.display()
                 )
             }),
             Err(restore_err) => Err(anyhow!(
-                "The update failed ({replace_err}) and the old version could not be put back ({restore_err}). \
-                 To restore it, rename `{}` to `{}`.",
+                "The update failed ({replace_err}) and the old version could not be put back ({restore_err}).\n\n\
+                 To restore it, rename\n    {}\nto\n    {}",
                 backup.display(),
                 shown.display()
             )),

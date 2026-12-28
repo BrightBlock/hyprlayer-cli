@@ -179,8 +179,8 @@ fn classify_release_list_error(body: &str) -> Option<anyhow::Error> {
     if message.contains("rate limit") {
         return Some(anyhow::anyhow!(
             "GitHub API rate limit exceeded (60 requests/hour for unauthenticated \
-             clients, shared across your whole network). Retry in an hour; \
-             'hyprlayer ai versions' caches its results for that long, so the \
+             clients, shared across your whole network).\n\
+             Retry in an hour. 'hyprlayer ai versions' caches its results for that long, so the \
              listing itself is not what exhausted it."
         ));
     }

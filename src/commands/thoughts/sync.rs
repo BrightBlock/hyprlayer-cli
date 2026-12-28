@@ -27,7 +27,7 @@ pub fn sync(args: SyncArgs) -> Result<()> {
 
     // The desktop app may show only the start, so an error goes first.
     match (synced, warning) {
-        (Err(error), Some(warning)) => Err(anyhow::anyhow!("{error:#}\n{warning}")),
+        (Err(error), Some(warning)) => Err(anyhow::anyhow!("{error:#}\n\n{warning}")),
         (synced, warning) => {
             if let Some(warning) = warning {
                 eprintln!("{warning}");

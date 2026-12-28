@@ -64,9 +64,9 @@ pub fn config(args: TelemetryConfigArgs) -> Result<()> {
 fn run_refresh(cfg: &mut HyprlayerConfig, config_path: &std::path::Path) -> Result<()> {
     if cfg.telemetry.mode == TelemetryMode::Off {
         eprintln!(
-            "Telemetry is off; refresh would shell out to `gh`/`git`. Run \
-             `hyprlayer telemetry on` first if you want to populate the \
-             org-managed key."
+            "Telemetry is off; refresh would shell out to `gh`/`git`.\n\n\
+             To populate the org-managed key, first run:\n    \
+             hyprlayer telemetry on"
         );
         return Ok(());
     }

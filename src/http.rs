@@ -39,8 +39,8 @@ impl std::fmt::Display for HttpError {
             HttpError::Status(code, body) => write!(f, "HTTP {code}: {body}"),
             HttpError::RateLimited(until) => {
                 f.write_str(
-                    "GitHub is limiting requests from this network. Without signing in it \
-                     allows 60 an hour, shared by everyone here. ",
+                    "GitHub is limiting requests from this network.\n\
+                     Without signing in it allows 60 an hour, shared by everyone here.\n",
                 )?;
                 match until {
                     Some(until) => write!(f, "Try again after {}.", until.format("%H:%M")),

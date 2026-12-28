@@ -286,7 +286,7 @@ fn run_again(exe: &Path, new_version: &str) -> ! {
         Ok(status) => std::process::exit(status.code().unwrap_or(1)),
         Err(e) => {
             eprintln!(
-                "Your command did not run: hyprlayer {new_version} is installed at `{}` but could not be started ({e}). \
+                "Your command did not run: hyprlayer {new_version} is installed at `{}` but could not be started ({e}).\n\
                  Try the command again. If that fails, reinstall hyprlayer.",
                 exe.display()
             );
@@ -390,7 +390,9 @@ fn check_release_in(
                 eprintln!("{e}");
                 return ReleaseCheckOutcome::Checked;
             }
-            Err(e) => eprintln!("Auto-update failed ({e}); falling back to notification."),
+            Err(e) => {
+                eprintln!("Auto-update failed; falling back to notification. The reason: {e}")
+            }
         }
     }
     print_update_notification(&info);
@@ -460,8 +462,8 @@ fn ensure_bundle_set_in(cfg: &mut config::HyprlayerConfig, now: i64) -> bool {
             }
             cfg.last_agent_check = Some(now);
             eprintln!(
-                "Claude + Codex agent setup remains incomplete because an existing path was left untouched. \
-                 Run 'hyprlayer ai status' to list the conflicts, then settle each with 'hyprlayer ai resolve'."
+                "Claude + Codex agent setup remains incomplete because an existing path was left untouched.\n\n{}",
+                agents::conflict_steps("")
             );
             return true;
         }
@@ -476,8 +478,10 @@ fn ensure_bundle_set_in(cfg: &mut config::HyprlayerConfig, now: i64) -> bool {
                 return true;
             }
             eprintln!(
-                "Failed to repair Claude + Codex agent links: {error}. \
-                 Run 'hyprlayer ai reinstall' to retry."
+                "{}",
+                with_retry(format!(
+                    "Failed to repair Claude + Codex agent links: {error}"
+                ))
             );
         }
     }
@@ -505,19 +509,28 @@ fn ensure_bundle_set_in(cfg: &mut config::HyprlayerConfig, now: i64) -> bool {
                 cfg.record_assets_version(&desired);
             } else {
                 eprintln!(
-                    "Claude + Codex bundles were downloaded, but an existing path prevented the full link set. \
-                     Run 'hyprlayer ai status' to list the conflicts, then settle each with 'hyprlayer ai resolve'."
+                    "Claude + Codex bundles were downloaded, but an existing path prevented the full link set.\n\n{}",
+                    agents::conflict_steps("")
                 );
             }
         }
         Err(e) => eprintln!(
-            "Failed to provision Claude + Codex agent files: {}. \
-             Run 'hyprlayer ai reinstall' to retry.",
-            e
+            "{}",
+            with_retry(format!(
+                "Failed to provision Claude + Codex agent files: {e}"
+            ))
         ),
     }
     crate::commands::ai::install_claude_hook_if_applicable(cfg);
     true
+}
+
+/// Many of these errors already end with the same advice.
+fn with_retry(mut message: String) -> String {
+    if !message.contains(agents::RETRY) {
+        message += agents::RETRY;
+    }
+    message
 }
 
 /// Re-add a Stop hook that something removed from settings.json since the

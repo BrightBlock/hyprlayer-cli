@@ -26,6 +26,33 @@ pub fn blob_ids(text: &[u8]) -> Vec<String> {
         .collect()
 }
 
+const AFTER_PULL_FAILED: &str = "Your notes are committed on this computer, but not pushed.\n\
+                                 Fix the problem above, then sync again.";
+
+fn pull_failed(reason: &str) -> String {
+    format!("Couldn't pull the notes: {reason}\n\n{AFTER_PULL_FAILED}")
+}
+
+/// Drops lines from the middle of long output, or the desktop app would cut the message's start.
+fn shortened(text: &str) -> String {
+    const HALF: usize = 400;
+    let mut before = 0;
+    let mut lines = Vec::new();
+    for line in text.lines() {
+        let after = before + line.len();
+        // Progress such as `Rebasing (1/1)` ends in a bare `\r`.
+        let last = line.trim_end().rsplit('\r').next().unwrap_or_default();
+        let is_reason = last.starts_with("error:") || last.starts_with("fatal:");
+        if after <= HALF || before + HALF >= text.len() || is_reason {
+            lines.push(line);
+        } else if lines.last() != Some(&"…") {
+            lines.push("…");
+        }
+        before = after + 1;
+    }
+    lines.join("\n")
+}
+
 impl GitRepo {
     pub fn open(path: &Path) -> Result<Self> {
         let repo = Repository::open(path)
@@ -96,8 +123,11 @@ impl GitRepo {
             // Not `sparse-checkout reapply`: it deletes ignored files outside the checkout.
             anyhow::anyhow!(
                 "The notes repository in {} uses a sparse index, which Hyprlayer can't read, so \
-                 nothing was committed. Run `git config --worktree index.sparse false` there, then \
-                 `git update-index --force-write-index`, and try again.",
+                 nothing was committed.\n\n\
+                 To fix it, run these two commands in that folder:\n    \
+                 git config --worktree index.sparse false\n    \
+                 git update-index --force-write-index\n\
+                 Then try again.",
                 self.path.display()
             )
         })
@@ -250,25 +280,40 @@ impl GitRepo {
             return Ok(());
         }
 
-        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
-        if self.abort_rebase_in_progress()? {
-            let stdout = String::from_utf8_lossy(&output.stdout);
-            let conflicts: Vec<&str> = stdout
-                .lines()
-                .filter(|l| l.starts_with("CONFLICT"))
-                .collect();
+        let stderr = shortened(String::from_utf8_lossy(&output.stderr).trim());
+        // Asked before the abort, because Git translates its CONFLICT lines.
+        let conflicted = self
+            .git_output(&["ls-files", "--unmerged"])
+            .is_ok_and(|unmerged| !unmerged.stdout.is_empty());
+        let path = self.path.display();
+        if !self.abort_rebase_in_progress()? {
+            anyhow::bail!(pull_failed(&stderr));
+        }
+        // The desktop app takes `git pull --rebase` in an error for a conflict.
+        if !conflicted {
             anyhow::bail!(
-                "git pull --rebase could not apply local commits in {:?}, so the rebase was aborted. Pull and resolve the conflict there, then sync again.\n{}",
-                self.path,
-                if conflicts.is_empty() {
-                    stderr
-                } else {
-                    conflicts.join("\n")
-                }
+                "Git could not apply local commits in {path}, so the rebase was aborted.\n\
+                 {stderr}\n\n{AFTER_PULL_FAILED}"
             );
         }
-
-        anyhow::bail!("git pull --rebase failed: {}", stderr);
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let mut conflicts: Vec<_> = stdout
+            .lines()
+            .filter(|line| line.starts_with("CONFLICT"))
+            .map(str::to_string)
+            .collect();
+        if conflicts.is_empty() {
+            conflicts.push(stderr);
+        }
+        anyhow::bail!(
+            "git pull --rebase could not apply local commits in {path}, so the rebase was aborted.\n\
+             {}\n\
+             Your notes are committed on this computer, but not pushed.\n\n\
+             To resolve the conflict, run this in that folder and follow what Git says:\n    \
+             git pull --rebase\n\
+             Then sync again.",
+            deletions::list_some(&conflicts)
+        );
     }
 
     /// `git pull --rebase` in steps, to stop before Git writes over or through a junction.
@@ -303,7 +348,7 @@ impl GitRepo {
         git(&self.path)
             .args(args)
             .output()
-            .with_context(|| format!("Failed to execute git {}", args.join(" ")))
+            .context("Failed to run git")
     }
 
     fn is_ancestor(&self, old: &str, new: &str) -> Result<bool> {
@@ -324,19 +369,20 @@ impl GitRepo {
 
     /// The commit `git pull` would take from the last fetch.
     fn fetched_commit(&self) -> Result<String> {
-        let fetched = std::fs::read(self.repo.path().join("FETCH_HEAD"))
-            .context("git pull --rebase failed: FETCH_HEAD can't be read")?;
+        let fetched = std::fs::read(self.repo.path().join("FETCH_HEAD")).map_err(|error| {
+            anyhow::anyhow!(pull_failed(&format!("FETCH_HEAD can't be read: {error}")))
+        })?;
         let fetched = String::from_utf8_lossy(&fetched);
         let mut commits = fetched
             .lines()
             .filter_map(|line| line.split_once("\t\t").map(|(commit, _)| commit));
         match (commits.next(), commits.next()) {
             (Some(commit), None) => Ok(commit.to_string()),
-            (None, _) => anyhow::bail!(
-                "git pull --rebase failed: Your configuration specifies to merge with a branch \
-                 from the remote, but no such ref was fetched."
-            ),
-            _ => anyhow::bail!("git pull --rebase failed: Cannot rebase onto multiple branches."),
+            (None, _) => anyhow::bail!(pull_failed(
+                "Your configuration specifies to merge with a branch from the remote, but no such \
+                 ref was fetched."
+            )),
+            _ => anyhow::bail!(pull_failed("Cannot rebase onto multiple branches.")),
         }
     }
 
@@ -354,7 +400,8 @@ impl GitRepo {
             let output = self.git_output(&args)?;
             if !output.status.success() {
                 anyhow::bail!(
-                    "Couldn't tell what the pull would change, so nothing was pulled. Git says: {}",
+                    "Couldn't tell what the pull would change, so nothing was pulled. Git says: {}\n\n\
+                     {AFTER_PULL_FAILED}",
                     String::from_utf8_lossy(&output.stderr).trim()
                 );
             }

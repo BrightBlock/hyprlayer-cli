@@ -8,9 +8,9 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 
 const EXCLUDE_LINE: &str = "/thoughts/";
-/// Finishes every sentence that offers real symlinks instead of junctions.
-pub const TURN_ON_SYMLINKS: &str = "turn on Developer Mode (Settings > System > For developers). \
-                                    Then run `hyprlayer thoughts init` again.";
+/// Ends every message that offers real symlinks instead of junctions.
+pub const TURN_ON_SYMLINKS: &str = "turn on Developer Mode (Settings > System > For developers).\n\
+                                    Then run this again:\n    hyprlayer thoughts init";
 /// Older Git deletes through junctions in `worktree remove`.
 const OLDEST_SAFE_GIT: (u32, u32) = (2, 54);
 /// Any case, because Windows folders ignore it; also matches a plain file or link.
@@ -90,7 +90,7 @@ pub fn protect(code_repo: &Path, notes_root: Option<&Path>, junctions: Junctions
     if problems.is_empty() {
         return Ok(());
     }
-    bail!(problems.join("\n"))
+    bail!(problems.join("\n\n"))
 }
 
 fn guard_checkout(
@@ -101,8 +101,9 @@ fn guard_checkout(
     let thoughts_dir = code_repo.join("thoughts");
     if !is_real_dir(&thoughts_dir)? {
         bail!(
-            "{} is itself a link, so it can't be protected. Remove that link and run \
-             `hyprlayer thoughts init`.",
+            "{} is itself a link, so it can't be protected.\n\n\
+             Remove that link, then run:\n    \
+             hyprlayer thoughts init",
             thoughts_dir.display()
         );
     }
@@ -112,8 +113,9 @@ fn guard_checkout(
     let state = guard_state(&thoughts_dir)?;
     if is_notes_repo || state == Guard::SomeoneElses {
         bail!(
-            "{} is a Git repository of its own. Move it elsewhere and run \
-             `hyprlayer thoughts init`.",
+            "{} is a Git repository of its own.\n\n\
+             Move it elsewhere, then run:\n    \
+             hyprlayer thoughts init",
             thoughts_dir.display()
         );
     }
@@ -226,7 +228,7 @@ impl CheckoutsAround {
         if problems.is_empty() {
             return Ok(());
         }
-        bail!(problems.join("\n"))
+        bail!(problems.join("\n\n"))
     }
 
     fn rule_problems(&self) -> Vec<String> {
@@ -239,15 +241,17 @@ impl CheckoutsAround {
                 Ok(false) => brought_back.push(top),
                 Err(error) => problems.push(format!(
                     "Couldn't check whether Git in {top} ignores this worktree's notes \
-                     ({error:#}). Once the worktree is removed, Git there could delete them. Put \
-                     the worktree outside that folder, or {TURN_ON_SYMLINKS}"
+                     ({error:#}).\n\
+                     Once the worktree is removed, Git there could delete them.\n\n\
+                     Put the worktree outside that folder, or {TURN_ON_SYMLINKS}"
                 )),
             }
         }
         if !brought_back.is_empty() {
             let rule = format!(
-                "An ignore rule in {} brings this worktree's notes back. Once the worktree is \
-                 removed, Git there can delete them. Remove that rule, put the worktree outside \
+                "An ignore rule in {} brings this worktree's notes back.\n\
+                 Once the worktree is removed, Git there can delete them.\n\n\
+                 Remove that rule, put the worktree outside \
                  that folder, or {TURN_ON_SYMLINKS}",
                 brought_back.join(" and ")
             );
@@ -267,8 +271,9 @@ impl CheckoutsAround {
     fn enclosed(&self) -> Option<String> {
         (!self.checkouts.is_empty()).then(|| {
             format!(
-                "This worktree is inside another Git checkout. Once it is removed, Git there can \
-                 delete your notes. Put the worktree outside that folder, or {TURN_ON_SYMLINKS}"
+                "This worktree is inside another Git checkout.\n\
+                 Once it is removed, Git there can delete your notes.\n\n\
+                 Put the worktree outside that folder, or {TURN_ON_SYMLINKS}"
             )
         })
     }
@@ -278,7 +283,8 @@ impl CheckoutsAround {
         self.unread.as_ref().map(|error| {
             format!(
                 "Couldn't tell whether this worktree is inside another Git checkout, where Git \
-                 could delete your notes ({error:#}). Fix that, or {TURN_ON_SYMLINKS}"
+                 could delete your notes ({error:#}).\n\n\
+                 Fix that, or {TURN_ON_SYMLINKS}"
             )
         })
     }
@@ -406,8 +412,9 @@ pub fn problems(code_repo: &Path) -> Vec<String> {
     let around = CheckoutsAround::of(code_repo);
     if !guards_in_place(code_repo).unwrap_or(false) || !around.notes_excluded() {
         found.push(
-            "The files that keep Git away from your notes are missing or incomplete. Run \
-             `hyprlayer thoughts sync` to put them back."
+            "The files that keep Git away from your notes are missing or incomplete.\n\n\
+             To put them back, run:\n    \
+             hyprlayer thoughts sync"
                 .to_string(),
         );
     }
@@ -579,8 +586,9 @@ fn refuse_tracked_thoughts(code_repo: &Path, record: Record) -> Result<()> {
     let staged = run(checking_git(code_repo).args(["ls-files", "-z", "--", THOUGHTS_PATHSPEC]))?;
     if !staged.stdout.is_empty() {
         bail!(
-            "Git already tracks `thoughts` in this repository, so it could delete your notes. \
-             Run `git rm -r --cached thoughts`, which keeps the files."
+            "Git already tracks `thoughts` in this repository, so it could delete your notes.\n\n\
+             To stop that and keep the files, run:\n    \
+             git rm -r --cached thoughts"
         );
     }
     refuse_history_with_thoughts(code_repo, record)
@@ -632,8 +640,9 @@ fn refuse_history_with_thoughts(code_repo: &Path, mode: Record) -> Result<()> {
         refs.push("a commit no branch points to".to_string());
     }
     bail!(
-        "Git history here holds `thoughts`: {} (commit {:.10}). Checking that out or merging it \
-         in this checkout can overwrite or delete your notes, so don't.",
+        "Git history here holds `thoughts`: {} (commit {:.10}).\n\
+         Checking that out or merging it in this checkout can overwrite or delete your notes, so \
+         don't.",
         refs.join(", "),
         commits[0]
     )
@@ -666,8 +675,9 @@ fn commits_with_thoughts(
         if is_partial_clone(code_repo) {
             bail!(
                 "This is a partial clone without its full history, so Hyprlayer can't tell \
-                 whether a branch holds `thoughts`. Use a full clone, or run \
-                 `git fetch --refetch --no-filter`."
+                 whether a branch holds `thoughts`.\n\n\
+                 Use a full clone, or run:\n    \
+                 git fetch --refetch --no-filter"
             );
         }
         let stderr = String::from_utf8_lossy(&output.stderr);
@@ -791,7 +801,9 @@ fn refuse_reincluded_thoughts(code_repo: &Path) -> Result<()> {
     let rule = rule.split('\t').next().unwrap_or_default();
     bail!(
         "An ignore rule in this repository brings `thoughts/` back ({rule}), so `git add` would \
-         reach your notes. Add `{EXCLUDE_LINE}` as the last line of that file."
+         reach your notes.\n\n\
+         Add this as the last line of that file:\n    \
+         {EXCLUDE_LINE}"
     )
 }
 

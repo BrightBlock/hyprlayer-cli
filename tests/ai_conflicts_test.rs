@@ -187,11 +187,10 @@ impl Sandbox {
         serde_json::from_slice(&out.stdout).unwrap()
     }
 
-    /// Runs the first command an error message quotes that starts like this.
+    /// Runs the first command an error message gives a line of its own that starts like this.
     fn follow(&self, printed: &str, start: &str, path: &str) -> Output {
-        let command = printed
-            .split('\'')
-            .find(|quoted| quoted.starts_with(start))
+        let command = commands(printed)
+            .find(|line| line.starts_with(start))
             .unwrap_or_else(|| panic!("no {start:?} in {printed}"));
         let path = self.str(path);
         let args: Vec<&str> = command
@@ -395,6 +394,11 @@ fn read_only_leaves_an_old_config_and_a_missing_link_alone() {
 
     assert_eq!(status["installed"], false);
     assert_eq!(sandbox.snapshot(), before);
+}
+
+/// The commands a message gives a line of their own.
+fn commands(message: &str) -> impl Iterator<Item = &str> {
+    message.lines().filter_map(|line| line.strip_prefix("    "))
 }
 
 fn with_personal_files() -> Sandbox {
@@ -1369,10 +1373,8 @@ fn a_version_that_is_not_downloaded_says_how_to_get_it() {
         &["ai", "resolve", "--version", "0.0.9", "--keep", &path],
     ] {
         let error = refused(&sandbox.run(args));
-        assert!(
-            error.contains("'hyprlayer ai reinstall --version 0.0.9'"),
-            "{error}"
-        );
+        let command = "hyprlayer ai reinstall --version 0.0.9";
+        assert!(commands(&error).any(|line| line == command), "{error}");
     }
 }
 
@@ -1402,7 +1404,8 @@ fn advice_for_another_config_file_names_it() {
         REPLACE.to_string(),
         KEEP.to_string(),
     ] {
-        assert!(advice.contains(&format!("'{start} {flags}'")), "{advice}");
+        let command = format!("{start} {flags}");
+        assert!(commands(&advice).any(|line| line == command), "{advice}");
     }
 }
 
@@ -1549,7 +1552,8 @@ fn following_the_advice_settles_a_folder_linked_to_an_edited_version() {
     let path = sandbox.str(".agents/skills");
     let resolve = refused(&run(&["ai", "resolve", "--replace", &path]));
     for out in [&text(&status), &resolve] {
-        assert!(out.contains("'hyprlayer ai reinstall'"), "{out}");
+        let command = "hyprlayer ai reinstall";
+        assert!(commands(out).any(|line| line == command), "{out}");
     }
 
     let advice = refused(&run(&["ai", "reinstall"]));
@@ -1573,7 +1577,8 @@ fn an_edited_version_and_an_unreadable_file_are_settled_by_the_advice() {
 
     let advice = refused(&run(&["ai", "reinstall"]));
     assert!(!advice.contains("ai resolve"), "a dead end: {advice}");
-    assert!(advice.contains("'hyprlayer ai reinstall'"), "{advice}");
+    let command = "hyprlayer ai reinstall";
+    assert!(commands(&advice).any(|line| line == command), "{advice}");
 
     drop(locked);
     let advice = refused(&run(&["ai", "reinstall"]));

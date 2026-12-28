@@ -49,12 +49,13 @@ pub(crate) fn untrusted_help(error: &ureq::Error) -> Option<String> {
         return None;
     }
     let mut help = format!(
-        "The server's certificate isn't trusted. A company proxy that inspects HTTPS traffic \
-         can cause this. Install your company's certificate on this computer, or set \
-         {CERT_FILE} to a PEM file that has it"
+        "The server's certificate isn't trusted.\n\
+         A company proxy that inspects HTTPS traffic can cause this.\n\n\
+         To fix it, install your company's certificate on this computer,\n\
+         or set {CERT_FILE} to a PEM file that has it."
     );
     if let Some(why) = &trust().unusable_file {
-        help += &format!(".\n{why}");
+        help += &format!("\n\n{why}");
     }
     Some(help)
 }

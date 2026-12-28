@@ -302,8 +302,7 @@ impl AgentTool {
             None => {
                 if !self.is_installed_at(staged) {
                     anyhow::bail!(
-                        "Downloaded {} bundle is incomplete — refusing to install. \
-                         Run 'hyprlayer ai reinstall' to retry.",
+                        "Downloaded {} bundle is incomplete — refusing to install.{RETRY}",
                         self
                     );
                 }
@@ -385,8 +384,7 @@ fn friendly_release_fetch_error(version: &str, error: http::HttpError) -> anyhow
     let tag = format!("v{version}");
     match error {
         http::HttpError::Status(404, _) => anyhow::anyhow!(
-            "Agent files for hyprlayer {version} are not available: GitHub has no {tag} release. \
-             Run 'hyprlayer ai versions' to list releases that include both Claude and Codex bundles."
+            "Agent files for hyprlayer {version} are not available: GitHub has no {tag} release.{LIST_VERSIONS}"
         ),
         http::HttpError::Status(code, body) => {
             let detail = serde_json::from_str::<GitHubError>(&body)
@@ -420,8 +418,7 @@ fn preflight_bundle_pair(digests: &Digests, version: &str) -> Result<()> {
         if !digests.contains_key(asset) {
             anyhow::bail!(
                 "The {tag} release does not list the complete Claude + Codex agent bundle \
-                 with SHA256 digests. \
-                 Run 'hyprlayer ai versions' to list installable releases."
+                 with SHA256 digests.{LIST_VERSIONS}"
             );
         }
     }
@@ -453,8 +450,7 @@ fn fetch_harness_asset_from_release(
 fn friendly_asset_download_error(tag: &str, asset: &str, error: http::HttpError) -> anyhow::Error {
     match error {
         http::HttpError::Status(404, _) => anyhow::anyhow!(
-            "The agent bundle `{asset}` is missing from the {tag} release. \
-             Run 'hyprlayer ai versions' to list installable releases."
+            "The agent bundle `{asset}` is missing from the {tag} release.{LIST_VERSIONS}"
         ),
         http::HttpError::Status(code, body) => {
             let detail = serde_json::from_str::<GitHubError>(&body)
@@ -1013,8 +1009,7 @@ fn claude_staged_manifest(
         None => {
             if !AgentTool::Claude.is_installed_at(staged) {
                 anyhow::bail!(
-                    "Downloaded Claude Code bundle is incomplete — refusing to install. \
-                     Run 'hyprlayer ai reinstall' to retry."
+                    "Downloaded Claude Code bundle is incomplete — refusing to install.{RETRY}"
                 );
             }
             manifest_for_tree(staged, version, AgentTool::Claude.harness_slug())?
@@ -1442,9 +1437,9 @@ fn managed_link_kind(path: &Path) -> Result<ManagedLinkKind> {
 fn windows_file_symlink_error(error: &std::io::Error, parent: &Path) -> String {
     if error.raw_os_error() == Some(1314) {
         format!(
-            "Windows could not create the required agent file symlink in {} (error 1314). \
-             Enable Windows Developer Mode or run hyprlayer from an elevated terminal, then retry. \
-             No agent links were changed.",
+            "Windows could not create the required agent file symlink in {} (error 1314).\n\
+             No agent links were changed.\n\n\
+             Enable Windows Developer Mode or run hyprlayer from an elevated terminal, then retry.",
             parent.display()
         )
     } else {
@@ -2077,10 +2072,23 @@ fn plan_link_farm(
     })
 }
 
+pub(crate) const RETRY: &str = "\n\nTo retry, run:\n    hyprlayer ai reinstall";
+const LIST_VERSIONS: &str = "\n\nTo list the releases that have both the Claude and Codex bundles, run:\n    hyprlayer ai versions";
+
 /// Both ways to settle a conflict, with the flags the install was given.
-pub(crate) fn settle_commands(flags: &str) -> String {
+fn settle_commands(flags: &str) -> String {
+    ["replace", "keep"]
+        .map(|way| format!("    hyprlayer ai resolve --{way} \"<path>\"{flags}"))
+        .join("\n")
+}
+
+/// What to do about files that are in the way.
+pub(crate) fn conflict_steps(flags: &str) -> String {
     format!(
-        "'hyprlayer ai resolve --replace \"<path>\"{flags}' or 'hyprlayer ai resolve --keep \"<path>\"{flags}'"
+        "To list the conflicts, run:\n    \
+         hyprlayer ai status{flags}\n\n\
+         Then replace or keep each file of yours with one of these:\n{}",
+        settle_commands(flags)
     )
 }
 
@@ -2100,19 +2108,19 @@ impl fmt::Display for UnreadableEntry {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(
             f,
-            "No agent files were changed, because Hyprlayer can't tell whether {} is yours: {}. ",
+            "No agent files were changed, because Hyprlayer can't tell whether {} is yours: {}.\n\n",
             self.path.display(),
             self.reason
         )?;
         match self.can_resolve {
             true => write!(
                 f,
-                "Make it readable, or settle it with {}",
+                "Make it readable, or replace or keep it with one of these:\n{}",
                 settle_commands(&self.flags)
             ),
             false => write!(
                 f,
-                "Make it readable or move it elsewhere, then run 'hyprlayer ai reinstall{}'",
+                "Make it readable or move it elsewhere, then run:\n    hyprlayer ai reinstall{}",
                 self.flags
             ),
         }
@@ -3366,8 +3374,9 @@ pub(crate) struct Resolution {
 pub(crate) fn require_downloaded(version: &str, flags: &str) -> Result<()> {
     if LocalBundle::load(version)?.is_none() {
         anyhow::bail!(
-            "Version {version} of the agent files is missing, edited or unreadable, so conflicts can't be listed. \
-             Run 'hyprlayer ai reinstall{flags}' first. It backs up your edits."
+            "Version {version} of the agent files is missing, edited or unreadable, so conflicts can't be listed.\n\n\
+             To fix that, run this first. It backs up your edits:\n    \
+             hyprlayer ai reinstall{flags}"
         );
     }
     Ok(())
@@ -3404,7 +3413,7 @@ pub(crate) fn resolve_conflicts(
             .find(|path| *path == name)
             .ok_or_else(|| {
                 anyhow::anyhow!(
-                    "{} is not a conflict. Run 'hyprlayer ai status --json{flags}' to list them.",
+                    "{} is not a conflict.\n\nTo list them, run:\n    hyprlayer ai status --json{flags}",
                     wanted.display()
                 )
             })
@@ -3645,7 +3654,10 @@ pub(crate) fn print_bundle_set_status(
         for conflict in &open {
             println!("    {}", conflict.path);
         }
-        println!("  Settle each with {}.", settle_commands(flags));
+        println!(
+            "\n  Replace or keep each with one of these:\n{}\n",
+            settle_commands(flags)
+        );
     }
     let edited = edits::edited_in_place();
     if !edited.is_empty() {
@@ -3658,7 +3670,7 @@ pub(crate) fn print_bundle_set_status(
         );
     }
     if let Err(error) = require_downloaded(desired, flags) {
-        println!("  {error}");
+        println!("\n  {}\n", error.to_string().replace("\n\n", "\n\n  "));
     }
 }
 
@@ -3747,7 +3759,8 @@ fn verify_pin_is_supported(manifest: &BundleManifest, pinned_version: Option<&st
     }
     anyhow::bail!(
         "The pinned {} assets bundle ({pinned}) needs hyprlayer {} or newer, but this \
-         binary is {cli}. Upgrade hyprlayer, or clear `agentsPinnedVersion` in your \
+         binary is {cli}.\n\n\
+         Upgrade hyprlayer, or clear `agentsPinnedVersion` in your \
          hyprlayer config to go back to the bundle that matches this binary.",
         manifest.harness,
         manifest.min_cli_version
@@ -3785,16 +3798,14 @@ fn verify_staged_completeness_for(
         if !path.is_file() {
             anyhow::bail!(
                 "Downloaded {label} bundle is incomplete — its manifest lists `{}`, \
-                 which the bundle does not contain. \
-                 Run 'hyprlayer ai reinstall' to retry.",
+                 which the bundle does not contain.{RETRY}",
                 entry.path
             );
         }
         integrity::verify_sha256(&path, &entry.sha256).map_err(|e| {
             anyhow::anyhow!(
                 "Downloaded {label} bundle is incomplete — `{}` does not match the \
-                 digest its manifest records ({e}). \
-                 Run 'hyprlayer ai reinstall' to retry.",
+                 digest its manifest records ({e}).{RETRY}",
                 entry.path
             )
         })?;

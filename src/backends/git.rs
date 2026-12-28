@@ -7,6 +7,7 @@ use std::path::{Path, PathBuf};
 use super::common::{FilesystemDirs, NotesRoot};
 use super::{BackendContext, StatusReport, ThoughtsBackend, common, notes_guard, search_copies};
 use crate::config::expand_path;
+use crate::deletions::list_some;
 use crate::git_ops::GitRepo;
 use crate::hooks;
 
@@ -75,7 +76,7 @@ impl ThoughtsBackend for GitBackend {
         if let Some(problem) = refreshed {
             eprintln!(
                 "{}",
-                format!("Warning: `thoughts/searchable/` is out of date. {problem}").yellow()
+                format!("Warning: `thoughts/searchable/` is out of date.\n{problem}").yellow()
             );
         }
 
@@ -242,8 +243,9 @@ fn refresh_search_copies(
                         });
                 return Ok(Some(if emptied {
                     format!(
-                        "The folder {} leads to is gone, and Git tracks no notes in it. Run \
-                         `hyprlayer thoughts init` in this repository to fix it.",
+                        "The folder {} leads to is gone, and Git tracks no notes in it.\n\n\
+                         To fix it, run this in this repository:\n    \
+                         hyprlayer thoughts init",
                         link.display()
                     )
                 } else {
@@ -252,7 +254,9 @@ fn refresh_search_copies(
             }
             Ok(real) if !area.contains(&real) => {
                 return Ok(Some(format!(
-                    "{} leads outside your notes folder. Run `hyprlayer thoughts init` to fix it.",
+                    "{} leads outside your notes folder.\n\n\
+                     To fix it, run this in this repository:\n    \
+                     hyprlayer thoughts init",
                     link.display()
                 )));
             }
@@ -290,11 +294,16 @@ fn refresh_search_copies(
         let _ = fs::hard_link(&note.real, &copy);
     }
     if !blocked.is_empty() {
+        let shown = |path: &PathBuf| {
+            let path = path.strip_prefix(ctx.code_repo).unwrap_or(path);
+            path.display().to_string()
+        };
+        let blocked: Vec<_> = blocked.iter().map(shown).collect();
         eprintln!(
             "{}\n{}",
             "Search won't find these notes, because something Hyprlayer didn't make has their place:"
                 .yellow(),
-            common::list_paths(&blocked, ctx.code_repo)
+            list_some(&blocked)
         );
     }
     Ok(None)

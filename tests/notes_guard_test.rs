@@ -675,7 +675,7 @@ fn a_partial_clone_is_refused_without_downloading_what_is_missing() {
     }
 }
 
-const ENCLOSED: &str = "This worktree is inside another Git checkout. Once it is removed, Git there can delete your notes. Put the worktree outside that folder, or turn on Developer Mode (Settings > System > For developers). Then run `hyprlayer thoughts init` again.";
+const ENCLOSED: &str = "This worktree is inside another Git checkout.\nOnce it is removed, Git there can delete your notes.\n\nPut the worktree outside that folder, or turn on Developer Mode (Settings > System > For developers).\nThen run this again:\n    hyprlayer thoughts init";
 
 impl Repo {
     /// Runs the guard on another checkout; `Some` holds why it was refused.
@@ -966,12 +966,12 @@ fn a_symlinked_path_or_a_ceiling_does_not_hide_the_checkout_around() {
     assert!(stderr(&out).contains(ENCLOSED), "{}", stderr(&out));
 }
 
-const RULE_ADVICE: &str = "Remove that rule, put the worktree outside that folder, or turn on Developer Mode (Settings > System > For developers). Then run `hyprlayer thoughts init` again.";
+const RULE_ADVICE: &str = "Remove that rule, put the worktree outside that folder, or turn on Developer Mode (Settings > System > For developers).\nThen run this again:\n    hyprlayer thoughts init";
 
 fn rule_warning(top: &Path) -> String {
     let top = top.canonicalize().unwrap().display().to_string();
     format!(
-        "An ignore rule in {} brings this worktree's notes back. Once the worktree is removed, Git there can delete them. {RULE_ADVICE}",
+        "An ignore rule in {} brings this worktree's notes back.\nOnce the worktree is removed, Git there can delete them.\n\n{RULE_ADVICE}",
         top.trim_start_matches(r"\\?\")
     )
 }

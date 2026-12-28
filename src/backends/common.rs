@@ -7,6 +7,7 @@ use std::path::{Path, PathBuf};
 
 use super::notes_guard::{self, Junctions};
 use super::search_copies;
+use crate::commands::telemetry::hook::shell_quote;
 use crate::config::BackendConfig;
 
 /// Build the `KEY=VALUE` pair to pass as `<cli> mcp add -e <pair>`.
@@ -37,11 +38,17 @@ pub fn warn_stale_thoughts_dir(code_repo: &Path, content_location: &str) {
     if stale.symlink_metadata().is_err() {
         return;
     }
+    let remove = if cfg!(windows) {
+        "If you don't need the old links, delete that folder.".to_string()
+    } else {
+        // No slash at the end: `rm` would empty the folder behind a link.
+        let path = shell_quote(&stale.display().to_string());
+        format!("If you don't need the old links, remove it:\n    rm -rf {path}")
+    };
     eprintln!(
         "{}",
         format!(
-            "Warning: stale `thoughts/` directory at {}. {content_location}. \
-             Remove with `rm -rf thoughts/` if you don't need the old links.",
+            "Warning: stale `thoughts/` directory at {}.\n{content_location}.\n\n{remove}",
             stale.display()
         )
         .yellow()
@@ -468,8 +475,8 @@ fn create_link(target: &Path, link: &Path, protect: &mut dyn FnMut() -> Result<(
     if let Some(drive) = link.parent().and_then(windows_volume::without_link_support) {
         return Err(error).with_context(|| {
             format!(
-                "{} can't hold links (exFAT and FAT drives can't). Move the code repository \
-                 to an NTFS drive.",
+                "{} can't hold links (exFAT and FAT drives can't).\n\
+                 Move the code repository to an NTFS drive.",
                 drive.display()
             )
         });
@@ -482,15 +489,16 @@ fn create_link(target: &Path, link: &Path, protect: &mut dyn FnMut() -> Result<(
         let drive = windows_volume::root_of(target).unwrap_or_else(|| target.to_path_buf());
         return Err(error).with_context(|| {
             format!(
-                "{} isn't a local drive, so linking to it needs Developer Mode (Settings > \
-                 System > For developers). Turn it on, then run `hyprlayer thoughts init` again.",
+                "{} isn't a local drive, so linking to it needs Developer Mode.\n\n\
+                 Turn it on in Settings > System > For developers, then run:\n    \
+                 hyprlayer thoughts init",
                 drive.display()
             )
         });
     }
     protect().map_err(|cause| {
         anyhow::anyhow!(offer_symlinks(&format!(
-            "Windows refused a symlink, and a junction isn't safe here. {cause:#}"
+            "Windows refused a symlink, and a junction isn't safe here.\n{cause:#}"
         )))
     })?;
     Ok(create_junction(target, link)?)
@@ -619,7 +627,7 @@ pub fn junction_warnings(code_repo: &Path) -> Vec<String> {
     if problems.is_empty() {
         return problems;
     }
-    vec![junction_warning(&problems.join("\n"))]
+    vec![junction_warning(&problems.join("\n\n"))]
 }
 
 fn has_junction(code_repo: &Path) -> bool {
@@ -631,7 +639,7 @@ fn has_junction(code_repo: &Path) -> bool {
 
 fn junction_warning(problem: &str) -> String {
     offer_symlinks(&format!(
-        "Warning: Git commands in this repository could delete your notes. {problem}"
+        "Warning: Git commands in this repository could delete your notes.\n\n{problem}"
     ))
     .yellow()
     .to_string()
@@ -643,7 +651,7 @@ fn offer_symlinks(problem: &str) -> String {
     if problem.contains(offer) {
         problem.to_string()
     } else {
-        format!("{problem}\nTo use real symlinks instead, {offer}")
+        format!("{problem}\n\nTo use real symlinks instead, {offer}")
     }
 }
 

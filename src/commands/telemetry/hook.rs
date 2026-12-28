@@ -244,7 +244,7 @@ impl std::fmt::Display for SettingsInStore {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(
             f,
-            "The Stop hook was not changed, because {} leads into Hyprlayer's own agent files. \
+            "The Stop hook was not changed, because {} leads into Hyprlayer's own agent files.\n\
              Remove the link {} or point it elsewhere, then run this again.",
             self.settings.display(),
             self.link.display()

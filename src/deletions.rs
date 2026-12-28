@@ -50,8 +50,9 @@ pub fn refuse_junctions(repo: &Repository, index: &Index, tracked: Tracked) -> R
             // An ordinary note that can't be read already has its own error.
             Err(_) if tracked == Tracked::Everything => continue,
             Err(error) => bail!(
-                "{} can't be read, so nothing was committed. It may be a junction, which Git would \
-                 use to delete the files behind it. The reason: {error}.",
+                "{} can't be read, so nothing was committed.\n\
+                 It may be a junction, which Git would use to delete the files behind it.\n\
+                 The reason: {error}.",
                 path.display()
             ),
         };
@@ -65,19 +66,18 @@ pub fn refuse_junctions(repo: &Repository, index: &Index, tracked: Tracked) -> R
                 .is_some_and(|head| head.get_path(&link).is_ok());
         let shown = path.display();
         let remove = remove_junction(&path, &target);
-        let steps = if tracked {
-            format!(
-                "Git already tracks this path. {remove} Then sync again. That sync removes for \
-                 everyone what Git tracks at this path, such as a note or someone else's link; \
-                 Git's history keeps it."
-            )
+        let effect = if tracked {
+            "\nGit already tracks this path. That sync removes for everyone what Git tracks there, \
+             such as a note or someone else's link. Git's history keeps it."
         } else {
-            format!("{remove} Then sync again.")
+            ""
         };
         bail!(
-            "{shown} is a junction, so nothing was committed. Don't run `git stash`, `git restore`, \
-             `git checkout` or `git reset` in the notes repository before you have fixed this: they \
-             can delete the files behind it. {steps}"
+            "{shown} is a junction, so nothing was committed.\n\n\
+             Don't run `git stash`, `git restore`, `git checkout` or `git reset` in the notes \
+             repository before you have fixed this: they can delete the files behind it.\n\n\
+             {remove}\n\n\
+             Then sync again.{effect}"
         );
     }
     Ok(())
@@ -85,9 +85,10 @@ pub fn refuse_junctions(repo: &Repository, index: &Index, tracked: Tracked) -> R
 
 fn remove_junction(path: &Path, target: &Path) -> String {
     format!(
-        "Take the junction out of the notes folder: run `cmd /c rmdir \"{}\"` in Command Prompt or \
-         PowerShell, which keeps the files in {}. If you still need it, make it again somewhere \
-         outside the notes folder.",
+        "To take the junction out of the notes folder, run this in Command Prompt or PowerShell:\n    \
+         cmd /c rmdir \"{}\"\n\
+         It keeps the files in {}.\n\
+         If you still need the junction, make it again somewhere outside the notes folder.",
         path.display(),
         target.display()
     )
@@ -144,21 +145,25 @@ pub fn refuse_pull_over_junctions(top: &Path, changes: &[Change]) -> Result<()> 
 
 fn unreadable(path: &Path, error: &io::Error) -> anyhow::Error {
     anyhow!(
-        "{} can't be read, so nothing was pulled. It is where the pull would write, and it may be \
-         or hold a junction, which Git would use to delete the files behind it. Notes this \
-         computer has committed are kept, but not pushed. The reason: {error}.",
+        "{} can't be read, so nothing was pulled.\n\
+         The pull would write there, and it may be or hold a junction, which Git would use to \
+         delete the files behind it.\n\
+         Notes this computer has committed are kept, but not pushed.\n\
+         The reason: {error}.",
         path.display()
     )
 }
 
 fn in_the_way(path: &Path, target: &Path) -> anyhow::Error {
     anyhow!(
-        "{} is a junction where the pull would write, so nothing was pulled. Its files in {} are \
-         untouched, and notes this computer has committed are kept, but not pushed. Don't run \
-         `git pull`, `git stash`, `git restore`, `git checkout` or `git reset` in the notes \
-         repository before you have fixed this: they can delete those files. {} Then sync again.",
+        "{} is a junction where the pull would write, so nothing was pulled.\n\
+         The files behind it are untouched. Notes this computer has committed are kept, but not \
+         pushed.\n\n\
+         Don't run `git pull`, `git stash`, `git restore`, `git checkout` or `git reset` in the \
+         notes repository before you have fixed this: they can delete the files behind it.\n\n\
+         {}\n\n\
+         Then sync again.",
         path.display(),
-        target.display(),
         remove_junction(path, target)
     )
 }
@@ -243,16 +248,20 @@ pub fn refuse_unproven(repo: &Repository, index: &Index, linked: &[PathBuf]) -> 
         problems.insert(problem.folder.clone(), problem);
     }
     if let Some(first) = problems.values().next() {
-        // The desktop app may show only the first sentence.
-        let others: Vec<_> = problems.keys().skip(1).take(5).collect();
+        // The desktop app may show only the first line.
+        let others = problems.keys().skip(1).map(|f| f.display().to_string());
+        let others: Vec<_> = others.collect();
         let others = match others.is_empty() {
             true => String::new(),
-            false => format!(" The same goes for {}.", name_all(&others)),
+            false => format!("\nThe same goes for:\n{}", list_some(&others)),
         };
         bail!(
-            "{} {}, so nothing was committed. Notes Git would have recorded as deleted, though \
-             they may still exist: {unproven}. {}{others} Fix that, then sync again. If you meant \
-             to remove them, commit that in the notes repository.",
+            "{} {}, so nothing was committed.\n\
+             {}\n\
+             Notes Git would have recorded as deleted, though they may still exist: {unproven}.\
+             {others}\n\n\
+             Fix that, then sync again.\n\n\
+             If you meant to remove them, commit that in the notes repository.",
             first.folder.display(),
             first.what,
             first.detail
@@ -261,9 +270,17 @@ pub fn refuse_unproven(repo: &Repository, index: &Index, linked: &[PathBuf]) -> 
     refuse_missing_folders(top, linked, &gone)
 }
 
-fn name_all(folders: &[&PathBuf]) -> String {
-    let names: Vec<_> = folders.iter().map(|f| f.display().to_string()).collect();
-    names.join(", ")
+/// Capped, because the desktop app shows only the end of a long message.
+pub fn list_some(items: &[String]) -> String {
+    const MOST: usize = 500;
+    let mut list = String::new();
+    for (shown, item) in items.iter().enumerate() {
+        if shown > 0 && list.len() + item.len() > MOST {
+            return format!("{list}  and {} more", items.len() - shown);
+        }
+        list += &format!("  {item}\n");
+    }
+    list.trim_end().to_string()
 }
 
 /// A drive that isn't mounted leaves an empty folder, where every note looks deleted.
@@ -294,11 +311,14 @@ pub fn refuse_missing_folders(top: &Path, linked: &[PathBuf], gone: &[PathBuf]) 
                 shell_quote(&names.join("/"))
             );
             bail!(
-                "The notes in {} are missing, so nothing was committed. Notes Git would have \
-                 recorded as deleted: {}. Bring the folder back, for example by reconnecting its \
-                 drive, or by running `{restore}` in {}, then sync again. If you deleted them on \
-                 purpose, run `hyprlayer thoughts uninit` in this repository first, or commit the \
-                 deletion in the notes repository.",
+                "The notes in {} are missing, so nothing was committed.\n\
+                 Notes Git would have recorded as deleted: {}.\n\n\
+                 To bring them back, reconnect the drive, or run this in {}:\n    \
+                 {restore}\n\
+                 Then sync again.\n\n\
+                 If you deleted them on purpose, run this in this repository first:\n    \
+                 hyprlayer thoughts uninit\n\
+                 or commit the deletion in the notes repository.",
                 native(&top.join(missing)).display(),
                 lost.count() + 1,
                 native(top).display()
