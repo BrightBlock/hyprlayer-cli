@@ -121,7 +121,7 @@ can't be read, since Hyprlayer can't tell whose it is. A reinstall or upgrade
 stops at an unreadable entry until you make it readable or settle it. You choose:
 
 ```bash
-hyprlayer ai resolve --replace <path> --keep <path> [--no-backup] [--json]
+hyprlayer ai resolve --replace "<path>" --keep "<path>" [--no-backup] [--json]
 ```
 
 `--replace` moves yours to `agent-backups/<time>/` in Hyprlayer's config folder
@@ -137,7 +137,7 @@ the same flag to mean the one you asked for; the error prints the commands:
 
 ```bash
 hyprlayer ai status --version X
-hyprlayer ai resolve --replace <path> --version X
+hyprlayer ai resolve --replace "<path>" --version X
 ```
 
 `ai status` changes nothing when given either flag. `ai resolve` saves the pin,
