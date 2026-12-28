@@ -496,14 +496,28 @@ fn create_link(target: &Path, link: &Path, protect: &mut dyn FnMut() -> Result<(
     Ok(create_junction(target, link)?)
 }
 
-#[cfg(windows)]
 fn is_junction(path: &Path) -> bool {
-    junction::get_target(path).is_ok()
+    matches!(junction_target(path), Ok(Some(_)))
+}
+
+/// Reads the junction itself, so it works when what it leads to is gone.
+#[cfg(windows)]
+pub fn junction_target(path: &Path) -> io::Result<Option<PathBuf>> {
+    // Without Developer Mode, Git writes a tracked symlink as a plain file, which can't be read as one.
+    if !fs::symlink_metadata(path)?.is_symlink() {
+        return Ok(None);
+    }
+    match junction::get_target(path) {
+        Ok(target) => Ok(Some(target)),
+        // Only Windows' own errors carry a code; without one, it is another kind of link.
+        Err(error) if error.raw_os_error().is_none() => Ok(None),
+        Err(error) => Err(error),
+    }
 }
 
 #[cfg(not(windows))]
-fn is_junction(_path: &Path) -> bool {
-    false
+pub fn junction_target(_path: &Path) -> io::Result<Option<PathBuf>> {
+    Ok(None)
 }
 
 /// Once Developer Mode is on, real symlinks end the risk; until then the junctions stay.
