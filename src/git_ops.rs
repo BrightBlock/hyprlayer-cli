@@ -38,12 +38,12 @@ fn shortened(text: &str) -> String {
     const HALF: usize = 400;
     let mut before = 0;
     let mut lines = Vec::new();
-    for line in text.lines() {
+    for line in text.split('\n') {
         let after = before + line.len();
         // Progress such as `Rebasing (1/1)` ends in a bare `\r`.
         let last = line.trim_end().rsplit('\r').next().unwrap_or_default();
         let is_reason = last.starts_with("error:") || last.starts_with("fatal:");
-        if after <= HALF || before + HALF >= text.len() || is_reason {
+        if before < HALF || after + HALF >= text.len() || is_reason {
             lines.push(line);
         } else if lines.last() != Some(&"…") {
             lines.push("…");
@@ -402,7 +402,7 @@ impl GitRepo {
                 anyhow::bail!(
                     "Couldn't tell what the pull would change, so nothing was pulled. Git says: {}\n\n\
                      {AFTER_PULL_FAILED}",
-                    String::from_utf8_lossy(&output.stderr).trim()
+                    shortened(String::from_utf8_lossy(&output.stderr).trim())
                 );
             }
             // Each path follows a field like `:100644 120000 <old> <new> T`.
