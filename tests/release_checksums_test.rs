@@ -13,11 +13,15 @@ use std::io::{BufRead, BufReader, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
+use std::thread::JoinHandle;
+use std::time::Duration;
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 const REPO: &str = "BrightBlock/hyprlayer-cli";
 const NEW_BINARY: &[u8] = b"the next hyprlayer binary";
+const SOCKET_TIMEOUT: Duration = Duration::from_secs(5);
 
 #[derive(Clone)]
 struct Reply {
@@ -46,6 +50,19 @@ struct GitHub {
     port: u16,
     routes: Arc<Mutex<HashMap<String, Reply>>>,
     seen: Arc<Mutex<Vec<String>>>,
+    stopping: Arc<AtomicBool>,
+    server: Option<JoinHandle<()>>,
+}
+
+impl Drop for GitHub {
+    fn drop(&mut self) {
+        self.stopping.store(true, Ordering::SeqCst);
+        // Wakes the blocked accept; without that, joining would hang.
+        let woken = TcpStream::connect_timeout(&([127, 0, 0, 1], self.port).into(), SOCKET_TIMEOUT);
+        if let (Ok(_), Some(server)) = (woken, self.server.take()) {
+            let _ = server.join();
+        }
+    }
 }
 
 impl GitHub {
@@ -55,12 +72,23 @@ impl GitHub {
         let routes = Arc::new(Mutex::new(HashMap::new()));
         let seen = Arc::new(Mutex::new(Vec::new()));
         let (served, log) = (Arc::clone(&routes), Arc::clone(&seen));
-        std::thread::spawn(move || {
+        let stopping = Arc::new(AtomicBool::new(false));
+        let stop = Arc::clone(&stopping);
+        let server = std::thread::spawn(move || {
             for stream in listener.incoming().flatten() {
+                if stop.load(Ordering::SeqCst) {
+                    break;
+                }
                 let _ = answer(stream, &served, &log);
             }
         });
-        Self { port, routes, seen }
+        Self {
+            port,
+            routes,
+            seen,
+            stopping,
+            server: Some(server),
+        }
     }
 
     fn route(&self, path: String, reply: Reply) {
@@ -119,6 +147,9 @@ fn answer(
     routes: &Mutex<HashMap<String, Reply>>,
     seen: &Mutex<Vec<String>>,
 ) -> std::io::Result<()> {
+    // A stalled client must not hold up the drop.
+    stream.set_read_timeout(Some(SOCKET_TIMEOUT))?;
+    stream.set_write_timeout(Some(SOCKET_TIMEOUT))?;
     let mut lines = BufReader::new(stream.try_clone()?).lines();
     let request = lines.next().unwrap_or(Ok(String::new()))?;
     for line in lines {
