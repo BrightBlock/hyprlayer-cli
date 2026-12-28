@@ -118,12 +118,12 @@ impl Fixture {
         git(&self.profile, dir, &["rev-parse", "main"])
     }
 
-    #[cfg(unix)]
     fn reject_pushes(&self, message: &str) {
-        use std::os::unix::fs::PermissionsExt;
         let hook = self.remote.join("hooks").join("pre-receive");
         std::fs::write(&hook, format!("#!/bin/sh\necho '{message}' >&2\nexit 1\n")).unwrap();
-        std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
+        #[cfg(unix)]
+        std::fs::set_permissions(&hook, std::os::unix::fs::PermissionsExt::from_mode(0o755))
+            .unwrap();
     }
 
     /// Lands a commit on the remote from a second clone, so the local repo is behind.
@@ -148,7 +148,6 @@ fn stderr(out: &Output) -> String {
     String::from_utf8_lossy(&out.stderr).into_owned()
 }
 
-#[cfg(unix)]
 #[test]
 fn a_push_refused_by_a_hook_fails_with_the_hooks_message_and_retries_next_time() {
     let f = fixture();
@@ -174,13 +173,23 @@ fn a_push_refused_by_a_hook_fails_with_the_hooks_message_and_retries_next_time()
 #[test]
 fn a_remote_ahead_without_conflict_is_rebased_and_pushed() {
     let f = fixture();
-    f.commit_on_remote("theirs.md", "theirs\n");
-    f.note("ours.md", "ours\n");
+    f.commit_on_remote("their nöte.md", "theirs\n");
+    f.note("our nöte.md", "ours\n");
 
     let out = f.sync();
     assert!(out.status.success(), "{}", stderr(&out));
     assert_eq!(f.head(&f.thoughts), f.head(&f.remote));
-    assert!(f.thoughts.join("theirs.md").exists());
+    assert!(f.thoughts.join("their nöte.md").exists());
+
+    // Nothing of our own this time, so the pull only moves forward.
+    f.commit_on_remote("a later nöte.md", "later\n");
+    let theirs = f.head(&f.remote);
+    let out = f.sync();
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert_eq!(f.head(&f.thoughts), theirs);
+    for name in ["their nöte.md", "our nöte.md", "a later nöte.md"] {
+        assert!(f.thoughts.join(name).exists(), "{name}");
+    }
 }
 
 #[test]
@@ -207,6 +216,56 @@ fn a_conflicting_remote_fails_and_leaves_no_rebase_in_progress() {
         std::fs::read_to_string(f.thoughts.join("seed.md")).unwrap(),
         "ours\n"
     );
+}
+
+/// Fails if the pull forgets where this branch left the remote before it was rewritten.
+#[test]
+fn a_commit_the_remote_dropped_is_not_pushed_back() {
+    let f = fixture();
+    f.commit_on_remote("dropped.md", "dropped\n");
+    assert!(f.sync().status.success());
+    let other = f.profile.join("other");
+    git(
+        &f.profile,
+        &other,
+        &["reset", "--quiet", "--hard", "HEAD~1"],
+    );
+    git(&f.profile, &other, &["push", "--quiet", "--force"]);
+    f.commit_on_remote("theirs.md", "theirs\n");
+    f.note("mine.md", "mine\n");
+
+    let out = f.sync();
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert_eq!(f.head(&f.thoughts), f.head(&f.remote));
+    let names = tracked(&f, &f.remote);
+    assert!(
+        names.contains("mine.md") && names.contains("theirs.md"),
+        "{names}"
+    );
+    assert!(!names.contains("dropped.md"), "{names}");
+}
+
+#[test]
+fn a_pull_that_cannot_start_fails_with_gits_reason_and_keeps_the_commit() {
+    for (state, reason) in [
+        ("offline", "does not appear to be a git repository"),
+        ("branch gone", "no such ref was fetched"),
+    ] {
+        let f = fixture();
+        if state == "offline" {
+            std::fs::rename(&f.remote, f.profile.join("away")).unwrap();
+        } else {
+            git(&f.profile, &f.remote, &["branch", "-m", "main", "other"]);
+        }
+        f.note("mine.md", "mine\n");
+
+        let out = f.sync();
+        let message = stderr(&out);
+        assert!(!out.status.success(), "{state}: sync exited 0");
+        assert!(message.contains("git pull --rebase failed: "), "{message}");
+        assert!(message.contains(reason), "{state}: {message}");
+        assert!(tracked(&f, &f.thoughts).contains("mine.md"), "{state}");
+    }
 }
 
 #[test]
@@ -330,11 +389,15 @@ fn two_projects() -> Fixture {
 
 /// The desktop app may cut the message after its first sentence.
 fn assert_stop_is_clear(message: &str, folder: &str) {
+    assert_stop_says(message, folder, "nothing was committed");
+}
+
+fn assert_stop_says(message: &str, folder: &str, what: &str) {
     let message = message.replace('\\', "/");
     let first = message.split(". ").next().unwrap();
     assert!(first.starts_with("Error: "), "{message}");
     assert!(first.contains(folder), "{folder}: {message}");
-    assert!(first.contains("nothing was committed"), "{message}");
+    assert!(first.contains(what), "{message}");
 }
 
 fn tracked(f: &Fixture, dir: &Path) -> String {
@@ -652,6 +715,13 @@ fn the_restore_command_for_missing_notes_works_as_printed() {
     }
 }
 
+#[cfg(windows)]
+fn make_junction(f: &Fixture, link: &Path, behind: &Path) {
+    let link = link.components().collect::<PathBuf>();
+    let line = format!("mklink /J \"{}\" \"{}\"", link.display(), behind.display());
+    type_in(f, &f.profile, &line);
+}
+
 /// Ways this could fail: only new junctions are seen, or only tracked ones; one that was untracked
 /// by hand is wiped by the pull; the printed steps reach the files, or don't end the block;
 /// libgit2 fails first, when the tracked link or note no longer matches what is on disk.
@@ -673,14 +743,6 @@ fn a_junction_in_the_notes_is_never_committed_and_the_printed_steps_keep_its_fil
         std::fs::create_dir(&behind).unwrap();
         std::fs::write(behind.join("only.md"), "only copy\n").unwrap();
         let junction = f.thoughts.join("repos\\myproj\\shared\\my ext");
-        let make = || {
-            let line = format!(
-                "mklink /J \"{}\" \"{}\"",
-                junction.components().collect::<PathBuf>().display(),
-                behind.display()
-            );
-            type_in(&f, &f.profile, &line);
-        };
         if state != "same target" && state != "new" {
             // What Git sets without Developer Mode, where libgit2 reads a link as a text file.
             let args = ["config", "core.symlinks", "false"];
@@ -711,7 +773,7 @@ fn a_junction_in_the_notes_is_never_committed_and_the_printed_steps_keep_its_fil
             assert!(junction.symlink_metadata().unwrap().is_file(), "{state}");
             std::fs::remove_file(&junction).unwrap();
         }
-        make();
+        make_junction(&f, &junction, &behind);
         if state == "untracked by hand" {
             let args = ["rm", "--quiet", "--cached", "--", shown];
             git(&f.profile, &f.thoughts, &args);
@@ -719,12 +781,7 @@ fn a_junction_in_the_notes_is_never_committed_and_the_printed_steps_keep_its_fil
         }
         let second = f.thoughts.join("repos\\myproj\\shared\\second");
         if state == "beside a new one" {
-            let line = format!(
-                "mklink /J \"{}\" \"{}\"",
-                second.components().collect::<PathBuf>().display(),
-                behind.display()
-            );
-            type_in(&f, &f.profile, &line);
+            make_junction(&f, &second, &behind);
         }
         // Makes the pull a real rebase, which is what reached the files.
         f.commit_on_remote("theirs.md", "theirs\n");
@@ -747,29 +804,16 @@ fn a_junction_in_the_notes_is_never_committed_and_the_printed_steps_keep_its_fil
         assert!(after == index, "{state}: the index changed");
         safe("the stop");
 
-        let ignore = printed(&message, "/repos");
-        if state == "new" {
-            // Ignoring it alone is enough here.
-            f.note(".gitignore", &format!("{ignore}\n"));
-        } else {
+        type_in(&f, &f.profile, &printed(&message, "cmd /c rmdir"));
+        assert!(junction.symlink_metadata().is_err(), "{state}");
+        safe("the printed command");
+        if state == "beside a new one" {
+            let out = f.sync();
+            let message = stderr(&out);
+            assert!(!out.status.success(), "the new junction was committed");
+            assert_stop_is_clear(&message, "repos/myproj/shared/second");
+            assert!(!message.contains("already tracks"), "{message}");
             type_in(&f, &f.profile, &printed(&message, "cmd /c rmdir"));
-            assert!(junction.symlink_metadata().is_err(), "{state}");
-            safe("the printed command");
-            let mut out = f.sync();
-            if state == "beside a new one" {
-                let message = stderr(&out);
-                assert!(!out.status.success(), "the new junction was committed");
-                assert_stop_is_clear(&message, "repos/myproj/shared/second");
-                assert!(!message.contains("already tracks"), "{message}");
-                f.note(".gitignore", &format!("{}\n", printed(&message, "/repos")));
-                out = f.sync();
-            }
-            assert!(out.status.success(), "{state}: {}", stderr(&out));
-            f.note(
-                ".gitignore",
-                &format!("{ignore}\n/repos/myproj/shared/second\n"),
-            );
-            make();
         }
         f.commit_on_remote("later.md", "later\n");
         for _ in 0..2 {
@@ -777,12 +821,120 @@ fn a_junction_in_the_notes_is_never_committed_and_the_printed_steps_keep_its_fil
             assert!(out.status.success(), "{state}: {}", stderr(&out));
         }
         safe("later syncs");
-        assert!(junction.join("only.md").exists(), "{state}");
         let names = tracked(&f, &f.remote);
         assert!(
             !names.contains("my ext") && !names.contains("second"),
             "{state}: {names}"
         );
+    }
+}
+
+/// Ways this could fail: only the changed path is looked at, not the folders above it or a junction
+/// inside a folder it replaces; a path only the replayed commits touch is missed; the local commit
+/// is lost or never pushed; a junction next to an incoming note blocks every sync.
+#[cfg(windows)]
+#[test]
+fn a_pull_never_writes_over_or_through_an_ignored_junction() {
+    for state in [
+        "link",
+        "folder",
+        "folder replaced",
+        "own commits",
+        "next to it",
+    ] {
+        let f = two_projects();
+        // What Git sets without Developer Mode, where it writes a link as a text file.
+        let args = ["config", "core.symlinks", "false"];
+        git(&f.profile, &f.thoughts, &args);
+        let shared = "repos/myproj/shared";
+        let shown = match state {
+            "folder replaced" => format!("{shared}/box/my ext"),
+            _ => format!("{shared}/my ext"),
+        };
+        f.note(".gitignore", &format!("/{shown}\n"));
+        let out = f.sync();
+        assert!(out.status.success(), "{state}: {}", stderr(&out));
+        f.commit_on_remote("theirs.md", "theirs\n");
+
+        let add_link = |dir: &Path, path: &str| {
+            let file = f.profile.join("text");
+            std::fs::write(&file, "/Users/someone/elsewhere").unwrap();
+            let args = ["hash-object", "-w", "--no-filters", file.to_str().unwrap()];
+            let entry = format!("120000,{},{path}", git(&f.profile, dir, &args));
+            let args = ["update-index", "--add", "--cacheinfo", &entry];
+            git(&f.profile, dir, &args);
+            git(&f.profile, dir, &["commit", "--quiet", "-m", "link"]);
+        };
+        let other = f.profile.join("other");
+        match state {
+            "link" => add_link(&other, &shown),
+            "folder replaced" => add_link(&other, &format!("{shared}/box")),
+            "own commits" => {
+                add_link(&f.thoughts, &shown);
+                let args = ["rm", "--quiet", "--cached", "--", &shown];
+                git(&f.profile, &f.thoughts, &args);
+                git(&f.profile, &f.thoughts, &["commit", "--quiet", "-m", "-"]);
+            }
+            _ => {
+                let theirs = match state {
+                    "folder" => other.join(&shown).join("theirs.md"),
+                    _ => other.join(shared).join("next.md"),
+                };
+                std::fs::create_dir_all(theirs.parent().unwrap()).unwrap();
+                std::fs::write(theirs, "theirs\n").unwrap();
+                git(&f.profile, &other, &["add", "--all", "--force"]);
+                git(&f.profile, &other, &["commit", "--quiet", "-m", state]);
+            }
+        }
+        git(&f.profile, &other, &["push", "--quiet"]);
+
+        let behind = f.profile.join("behind");
+        std::fs::create_dir(&behind).unwrap();
+        std::fs::write(behind.join("only.md"), "only copy\n").unwrap();
+        let junction = f.thoughts.join(&shown);
+        std::fs::create_dir_all(junction.parent().unwrap()).unwrap();
+        make_junction(&f, &junction, &behind);
+        let safe = |step: &str| {
+            let text = std::fs::read_to_string(behind.join("only.md")).unwrap_or_default();
+            assert_eq!(text, "only copy\n", "{state}: lost by {step}");
+            let count = std::fs::read_dir(&behind).unwrap().count();
+            assert_eq!(count, 1, "{state}: written through by {step}");
+        };
+        f.note("mine.md", "mine\n");
+        let remote = f.head(&f.remote);
+
+        if state != "next to it" {
+            let mut message = String::new();
+            let mut heads = Vec::new();
+            for _ in 0..2 {
+                let out = f.sync();
+                message = stderr(&out);
+                safe("the stop");
+                assert!(!out.status.success(), "{state}: sync went on");
+                assert_stop_says(&message, &shown, "nothing was pulled");
+                assert!(message.contains("Don't run `git pull`"), "{message}");
+                assert_eq!(f.head(&f.remote), remote, "{state}");
+                assert!(!f.thoughts.join("theirs.md").exists(), "{state}");
+                assert!(tracked(&f, &f.thoughts).contains("mine.md"), "{state}");
+                heads.push(f.head(&f.thoughts));
+            }
+            assert_eq!(heads[0], heads[1], "{state}");
+            type_in(&f, &f.profile, &printed(&message, "cmd /c rmdir"));
+            assert!(junction.symlink_metadata().is_err(), "{state}");
+            safe("the printed command");
+        }
+        let out = f.sync();
+        assert!(out.status.success(), "{state}: {}", stderr(&out));
+        safe("the next sync");
+        assert_eq!(f.head(&f.thoughts), f.head(&f.remote), "{state}");
+        let names = tracked(&f, &f.remote);
+        assert!(
+            names.contains("mine.md") && names.contains("theirs.md"),
+            "{state}: {names}"
+        );
+        if state == "next to it" {
+            assert!(junction.join("only.md").exists(), "the junction is gone");
+        }
     }
 }
 

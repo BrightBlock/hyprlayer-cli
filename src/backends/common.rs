@@ -756,16 +756,24 @@ fn remove_system_files(dir: &Path, with_subfolders: bool) {
 
 /// Looks through every folder without following links; one that can't be read may hold anything.
 fn may_hold_junction(dir: &Path) -> bool {
-    let Ok(mut entries) = fs::read_dir(dir) else {
-        return true;
-    };
-    entries.any(|entry| {
-        let Ok((path, kind)) = entry.and_then(|entry| Ok((entry.path(), entry.file_type()?)))
-        else {
-            return true;
-        };
-        is_junction(&path) || (kind.is_dir() && may_hold_junction(&path))
-    })
+    !matches!(find_junction(dir), Ok(None))
+}
+
+/// The first junction inside a folder, without following any link.
+pub fn find_junction(dir: &Path) -> io::Result<Option<PathBuf>> {
+    for entry in fs::read_dir(dir)? {
+        let entry = entry?;
+        let path = entry.path();
+        if junction_target(&path)?.is_some() {
+            return Ok(Some(path));
+        }
+        if entry.file_type()?.is_dir()
+            && let Some(found) = find_junction(&path)?
+        {
+            return Ok(Some(found));
+        }
+    }
+    Ok(None)
 }
 
 /// The links in `thoughts/` that lead where `init` points them.

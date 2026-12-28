@@ -1,10 +1,11 @@
 use anyhow::{Context, Result};
 use git2::{Repository, Status, StatusOptions};
 use std::path::{Path, PathBuf};
+use std::process::Output;
 use std::time::UNIX_EPOCH;
 
 use crate::backends::notes_guard::git;
-use crate::deletions::{self, Tracked};
+use crate::deletions::{self, Change, Tracked};
 
 const SKIP_WORKTREE: u16 = git2::IndexEntryExtendedFlag::SKIP_WORKTREE.bits();
 
@@ -214,11 +215,11 @@ impl GitRepo {
     /// Pull with rebase using git command (git2 doesn't support rebase well).
     /// A failed rebase is aborted, so the repository is never left mid-rebase.
     pub fn pull_rebase(&self) -> Result<()> {
-        let output = git(&self.path)
-            .args(["pull", "--rebase"])
-            .output()
-            .context("Failed to execute git pull --rebase")?;
-
+        let output = if cfg!(windows) {
+            self.pull_around_junctions()?
+        } else {
+            self.git_output(&["pull", "--rebase"])?
+        };
         if output.status.success() {
             return Ok(());
         }
@@ -242,6 +243,107 @@ impl GitRepo {
         }
 
         anyhow::bail!("git pull --rebase failed: {}", stderr);
+    }
+
+    /// `git pull --rebase` in steps, to stop before Git writes over or through a junction.
+    fn pull_around_junctions(&self) -> Result<Output> {
+        // Where this branch left a remote that was rewritten; only the reflog before the fetch knows.
+        let fork = self.git_output(&["merge-base", "--fork-point", "@{upstream}", "HEAD"])?;
+        let fork = String::from_utf8_lossy(&fork.stdout).trim().to_string();
+        let fetch = self.git_output(&["fetch"])?;
+        if !fetch.status.success() {
+            return Ok(fetch);
+        }
+        let theirs = self.fetched_commit()?;
+        let rewritten = !fork.is_empty() && !self.is_ancestor(&fork, &theirs)?;
+        let base = if rewritten { &fork } else { &theirs };
+        let top = self.repo.workdir().unwrap_or(&self.path);
+        let changes = self.changes_of_pull(base, &theirs)?;
+        deletions::refuse_pull_over_junctions(top, &changes)?;
+
+        // What `git pull --rebase` runs, on the commit just checked rather than a newer one.
+        let mut args = if self.is_ancestor("HEAD", &theirs)? {
+            vec!["merge", "--ff-only", &theirs]
+        } else {
+            vec!["rebase", "--onto", &theirs, base]
+        };
+        if self.pull_autostashes() {
+            args.insert(1, "--autostash");
+        }
+        self.git_output(&args)
+    }
+
+    fn git_output(&self, args: &[&str]) -> Result<Output> {
+        git(&self.path)
+            .args(args)
+            .output()
+            .with_context(|| format!("Failed to execute git {}", args.join(" ")))
+    }
+
+    fn is_ancestor(&self, old: &str, new: &str) -> Result<bool> {
+        let output = self.git_output(&["merge-base", "--is-ancestor", old, new])?;
+        Ok(output.status.success())
+    }
+
+    /// `git merge` doesn't read the settings `git pull --rebase` does.
+    fn pull_autostashes(&self) -> bool {
+        let config = self.repo.config();
+        config.is_ok_and(|config| {
+            ["pull.autostash", "rebase.autostash"]
+                .iter()
+                .find_map(|name| config.get_bool(name).ok())
+                .unwrap_or(false)
+        })
+    }
+
+    /// The commit `git pull` would take from the last fetch.
+    fn fetched_commit(&self) -> Result<String> {
+        let fetched = std::fs::read(self.repo.path().join("FETCH_HEAD"))
+            .context("git pull --rebase failed: FETCH_HEAD can't be read")?;
+        let fetched = String::from_utf8_lossy(&fetched);
+        let mut commits = fetched
+            .lines()
+            .filter_map(|line| line.split_once("\t\t").map(|(commit, _)| commit));
+        match (commits.next(), commits.next()) {
+            (Some(commit), None) => Ok(commit.to_string()),
+            (None, _) => anyhow::bail!(
+                "git pull --rebase failed: Your configuration specifies to merge with a branch \
+                 from the remote, but no such ref was fetched."
+            ),
+            _ => anyhow::bail!("git pull --rebase failed: Cannot rebase onto multiple branches."),
+        }
+    }
+
+    /// Replaying a local commit writes its paths too, even those a later one removes.
+    fn changes_of_pull(&self, base: &str, theirs: &str) -> Result<Vec<Change>> {
+        let raw = ["--raw", "-z", "--no-renames"];
+        let incoming = [&["diff-tree", "-r"], &raw[..], &["HEAD", theirs]].concat();
+        let replayed = format!("{base}..HEAD");
+        let log = ["-c", "log.showRoot=true", "log", "--format="];
+        let options = ["--no-merges", "--no-show-signature", &replayed];
+        let replayed = [&log[..], &raw, &options].concat();
+
+        let mut changes = Vec::new();
+        for args in [incoming, replayed] {
+            let output = self.git_output(&args)?;
+            if !output.status.success() {
+                anyhow::bail!(
+                    "Couldn't tell what the pull would change, so nothing was pulled. Git says: {}",
+                    String::from_utf8_lossy(&output.stderr).trim()
+                );
+            }
+            // Each path follows a field like `:100644 120000 <old> <new> T`.
+            let mut fields = output.stdout.split(|&byte| byte == 0);
+            while let (Some(modes), Some(path)) = (fields.next(), fields.next()) {
+                let mode = String::from_utf8_lossy(modes);
+                let mode = mode.split(' ').nth(1).unwrap_or_default();
+                changes.push(Change {
+                    path: PathBuf::from(String::from_utf8_lossy(path).into_owned()),
+                    writes_file: mode != "000000" && mode != "160000",
+                });
+            }
+        }
+        Ok(changes)
     }
 
     fn abort_rebase_in_progress(&self) -> Result<bool> {
