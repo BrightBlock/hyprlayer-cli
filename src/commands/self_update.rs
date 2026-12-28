@@ -2,8 +2,9 @@
 
 use anyhow::{Context, Result, anyhow, bail};
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 use std::time::Duration;
+use wait_timeout::ChildExt;
 
 use crate::agents;
 use crate::cli::SelfUpdateArgs;
@@ -17,6 +18,10 @@ use crate::version_source;
 /// is plenty of headroom and stops a hostile/misconfigured source from
 /// streaming gigabytes into the temp dir before we verify the digest.
 const MAX_BINARY_BYTES: u64 = 200 * 1024 * 1024;
+/// Long, because a virus scan can delay a new program's first start.
+const START_TIMEOUT: Duration = Duration::from_secs(30);
+const LOCK_TRIES: u32 = 30;
+const LOCK_PAUSE: Duration = Duration::from_millis(100);
 
 pub fn run(args: SelfUpdateArgs) -> Result<()> {
     let method = InstallMethod::detect();
@@ -213,50 +218,132 @@ fn direct_update(info: &UpdateInfo, quiet: bool) -> Result<()> {
         .with_context(|| format!("Integrity check failed for `{asset}`"))?;
 
     remove_leftovers();
-    replace_current_exe(&bin_path)
+    let shown = std::env::current_exe()?;
+    let exe = shown.canonicalize()?;
+    let staged = Staged::beside(&exe, &bin_path).with_context(|| {
+        format!(
+            "Nothing changed: could not write the new version beside `{}`",
+            shown.display()
+        )
+    })?;
+    if !starts(&staged.0) {
+        return Err(WontStart(info.latest.clone()).into());
+    }
+    swap(&staged.0, &exe, &shown)
+}
+
+/// The checksum matched, but this computer can't run the result.
+#[derive(Debug)]
+pub struct WontStart(String);
+
+impl std::fmt::Display for WontStart {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "hyprlayer {} does not start on this computer, so the current version was kept.",
+            self.0
+        )
+    }
+}
+
+impl std::error::Error for WontStart {}
+
+/// The new binary beside the old one, removed on drop unless it was moved into place.
+struct Staged(PathBuf);
+
+impl Staged {
+    fn beside(exe: &Path, new: &Path) -> Result<Self> {
+        let name = format!(".hyprlayer-{}-new.exe", uuid::Uuid::new_v4().simple());
+        let staged = Self(exe.with_file_name(name));
+        std::fs::copy(new, &staged.0)?;
+        // On disk before the swap, so a power cut can't leave an empty file in place.
+        std::fs::File::options()
+            .write(true)
+            .open(&staged.0)?
+            .sync_all()?;
+        #[cfg(unix)]
+        std::fs::set_permissions(&staged.0, exe.metadata()?.permissions())?;
+        Ok(staged)
+    }
+}
+
+impl Drop for Staged {
+    fn drop(&mut self) {
+        // Windows can hold a program's file for a moment after it exits.
+        for _ in 0..LOCK_TRIES {
+            match std::fs::remove_file(&self.0) {
+                Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+                    std::thread::sleep(LOCK_PAUSE)
+                }
+                _ => return,
+            }
+        }
+    }
+}
+
+/// `--version` exits while arguments are parsed, before any startup work.
+fn starts(staged: &Path) -> bool {
+    let mut command = Command::new(staged);
+    command
+        .arg("--version")
+        .env(version::JUST_UPDATED_ENV, "1")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    let Ok(mut child) = without_error_dialogs(|| command.spawn()) else {
+        return false;
+    };
+    match child.wait_timeout(START_TIMEOUT) {
+        Ok(Some(status)) => status.success(),
+        _ => {
+            let _ = child.kill();
+            let _ = child.wait();
+            false
+        }
+    }
 }
 
 #[cfg(not(windows))]
-fn replace_current_exe(bin_path: &Path) -> Result<()> {
-    self_replace::self_replace(bin_path)
-        .context("Nothing changed: could not replace the hyprlayer binary")
+fn without_error_dialogs<T>(spawn: impl FnOnce() -> T) -> T {
+    spawn()
+}
+
+/// A missing DLL would otherwise open a dialog and wait for someone to close it.
+#[cfg(windows)]
+fn without_error_dialogs<T>(spawn: impl FnOnce() -> T) -> T {
+    use windows_sys::Win32::System::Diagnostics::Debug::{
+        GetErrorMode, SEM_FAILCRITICALERRORS, SetErrorMode,
+    };
+    // SAFETY: both only read or set this process's own flags, which the child inherits.
+    let before = unsafe { GetErrorMode() };
+    unsafe { SetErrorMode(before | SEM_FAILCRITICALERRORS) };
+    let spawned = spawn();
+    unsafe { SetErrorMode(before) };
+    spawned
+}
+
+#[cfg(not(windows))]
+fn swap(staged: &Path, exe: &Path, shown: &Path) -> Result<()> {
+    std::fs::rename(staged, exe)
+        .with_context(|| format!("Nothing changed: could not replace `{}`", shown.display()))
 }
 
 #[cfg(windows)]
-fn replace_current_exe(bin_path: &Path) -> Result<()> {
+fn swap(staged: &Path, exe: &Path, shown: &Path) -> Result<()> {
     const ERROR_SHARING_VIOLATION: i32 = 32;
 
-    let shown = std::env::current_exe()?;
-    let exe = shown.canonicalize()?;
-    let dir = exe
-        .parent()
-        .ok_or_else(|| anyhow!("current executable has no parent directory"))?;
-    let backup = dir.join(format!(
-        ".hyprlayer-{}-old.exe",
-        uuid::Uuid::new_v4().simple()
-    ));
-    let staged = dir.join(format!(
-        ".hyprlayer-{}-new.exe",
-        uuid::Uuid::new_v4().simple()
-    ));
+    // Checked while the old binary is still in place, because waiting later would leave none.
+    wait_until_movable(staged).with_context(|| {
+        format!(
+            "Nothing changed: the new version of `{}` is locked, perhaps by a virus scanner. \
+             Try again in a few minutes",
+            shown.display()
+        )
+    })?;
+    let name = format!(".hyprlayer-{}-old.exe", uuid::Uuid::new_v4().simple());
+    let backup = exe.with_file_name(name);
 
-    // On disk first, so only two renames stand between the old binary and the new.
-    let copied = std::fs::copy(bin_path, &staged).and_then(|_| {
-        let file = std::fs::File::options().write(true).open(&staged)?;
-        file.sync_all()
-    });
-    if let Err(e) = copied {
-        let _ = std::fs::remove_file(&staged);
-        return Err(e).with_context(|| {
-            format!(
-                "Nothing changed: could not write the new version beside `{}`",
-                shown.display()
-            )
-        });
-    }
-
-    if let Err(e) = std::fs::rename(&exe, &backup) {
-        let _ = std::fs::remove_file(&staged);
+    if let Err(e) = std::fs::rename(exe, &backup) {
         if e.raw_os_error() == Some(ERROR_SHARING_VIOLATION) {
             bail!(
                 "Nothing changed: `{}` is in use by another program. \
@@ -272,10 +359,8 @@ fn replace_current_exe(bin_path: &Path) -> Result<()> {
         });
     }
 
-    if let Err(replace_err) = std::fs::rename(&staged, &exe) {
-        let restored = restore(&backup, &exe);
-        let _ = std::fs::remove_file(&staged);
-        return match restored {
+    if let Err(replace_err) = std::fs::rename(staged, exe) {
+        return match restore(&backup, exe) {
             Ok(()) => Err(replace_err).with_context(|| {
                 format!(
                     "Nothing changed: could not move the new version into `{}`, so the old one was put back. \
@@ -296,14 +381,29 @@ fn replace_current_exe(bin_path: &Path) -> Result<()> {
     Ok(())
 }
 
+/// Opens the file the way a rename does, until nothing forbids it.
+#[cfg(windows)]
+fn wait_until_movable(path: &Path) -> std::io::Result<()> {
+    use std::os::windows::fs::OpenOptionsExt;
+    const DELETE: u32 = 0x0001_0000;
+    let open = || std::fs::File::options().access_mode(DELETE).open(path);
+    for _ in 0..LOCK_TRIES {
+        if open().is_ok() {
+            return Ok(());
+        }
+        std::thread::sleep(LOCK_PAUSE);
+    }
+    open().map(|_| ())
+}
+
 /// Retries because a virus scanner can briefly hold a file that just moved.
 #[cfg(windows)]
 fn restore(backup: &Path, exe: &Path) -> std::io::Result<()> {
-    for _ in 0..20 {
+    for _ in 0..LOCK_TRIES {
         if std::fs::rename(backup, exe).is_ok() {
             return Ok(());
         }
-        std::thread::sleep(Duration::from_millis(100));
+        std::thread::sleep(LOCK_PAUSE);
     }
     std::fs::copy(backup, exe).map(|_| ())
 }

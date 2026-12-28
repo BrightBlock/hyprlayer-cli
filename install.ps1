@@ -49,6 +49,8 @@ if (Test-Path $InstallDir) {
 $BinaryPath = "$BinDir\hyprlayer.exe"
 $TempDir = Join-Path ([System.IO.Path]::GetTempPath()) ("hyprlayer-install-" + [guid]::NewGuid().ToString("N"))
 $TempBinaryPath = Join-Path $TempDir "hyprlayer.exe"
+# Beside the old binary, so that replacing it doesn't copy across drives.
+$StagedPath = "$BinDir\.hyprlayer-$([guid]::NewGuid().ToString("N"))-new.exe"
 $SumsPath = Join-Path $TempDir "SHA256SUMS"
 $DownloadUrl = "$Web/$Repo/releases/download/$Version"
 
@@ -89,14 +91,22 @@ try {
     }
     Write-Host "Checksum verified ($Expected)" -ForegroundColor Green
 
-    if (Test-Path $InstallDir) {
-        Remove-Item -Recurse -Force $InstallDir
-    }
+    # Replaces only the installer's own files: the folder can hold a person's files too.
     New-Item -ItemType Directory -Force -Path $BinDir | Out-Null
-    Move-Item -Force $TempBinaryPath $BinaryPath
+    Move-Item $TempBinaryPath $StagedPath
+    try {
+        Move-Item -Force $StagedPath $BinaryPath
+    } catch {
+        Write-Host "Error: Could not replace $BinaryPath" -ForegroundColor Red
+        Write-Host "       Close other hyprlayer programs and try again." -ForegroundColor Red
+        throw
+    }
     Set-Content -Path "$BinDir\hyprlayer.install-method" -Value "windows-installer" -NoNewline -Encoding ascii
 }
 finally {
+    if (Test-Path $StagedPath) {
+        Remove-Item -Force $StagedPath -ErrorAction SilentlyContinue
+    }
     if (Test-Path $TempDir) {
         Remove-Item -Recurse -Force $TempDir -ErrorAction SilentlyContinue
     }
@@ -135,4 +145,4 @@ if ($UserPath -notlike "*$BinDir*") {
 Write-Host ""
 Write-Host "Run 'hyprlayer --version' to verify the installation." -ForegroundColor Green
 Write-Host ""
-Write-Host "To uninstall, simply remove: $InstallDir" -ForegroundColor Yellow
+Write-Host "To uninstall, remove $BinaryPath and $BinDir\hyprlayer.install-method" -ForegroundColor Yellow

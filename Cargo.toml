@@ -22,8 +22,6 @@ uuid = { version = "1", features = ["v4"] }
 getrandom = "0.2"
 sha2 = "0.10"
 hex = "0.4"
-# Atomic binary replacement without pulling in a second HTTP client.
-self-replace = "1.5"
 tempfile = "3"
 # Serialize automatic repair and explicit reinstall across CLI processes.
 fs2 = "0.4"
@@ -52,6 +50,8 @@ toml = "1.1"
 libc = "0.2"
 
 [target.'cfg(windows)'.dependencies]
+# Deletes the old binary after an update, once this process has exited.
+self-replace = "1.5"
 # Safe wrapper that enables ANSI rendering in the Windows console and reports via
 # Result when the console can't support it. Windows-only so it never enters the
 # dependency graph for other platforms.
@@ -59,10 +59,12 @@ enable-ansi-support = "0.2"
 # Symlinks normally require Developer Mode or elevated privileges on Windows.
 # Managed directory entries fall back to junctions, managed files to hard links.
 junction = "2.0.0"
-# Drive and filesystem checks for `thoughts/` links, and hard-link counts for `searchable/`.
+# Drive and filesystem checks for `thoughts/` links, hard-link counts for `searchable/`,
+# and the error mode for trying out an update.
 windows-sys = { version = "0.61", features = [
     "Win32_Foundation",
     "Win32_Storage_FileSystem",
+    "Win32_System_Diagnostics_Debug",
     "Win32_System_SystemServices",
     "Win32_System_WindowsProgramming",
 ] }
