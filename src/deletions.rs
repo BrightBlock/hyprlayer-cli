@@ -1,14 +1,90 @@
-//! Proves that notes are gone from disk before a sync commits them as deleted.
+//! Stops a sync before it commits something that would lose notes or the files behind a junction.
 
 use anyhow::{Result, bail};
-use git2::{Delta, Index, Repository};
+use git2::{Delta, FileMode, Index, Repository};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ffi::OsString;
 use std::fs::{self, FileType, Metadata};
 use std::io;
 use std::path::{Component, Path, PathBuf};
 
-use crate::backends::common::is_system_file;
+use crate::backends::common::{is_system_file, junction_target};
+use crate::backends::notes_guard::ignore_line_for;
+use crate::commands::telemetry::hook::shell_quote;
+
+/// Git on Windows takes a committed junction for a deleted link, and its advice empties the folder behind.
+pub fn refuse_junctions(repo: &Repository, index: &Index) -> Result<()> {
+    let Some(top) = repo.workdir() else {
+        return Ok(());
+    };
+    let head = repo.head().and_then(|head| head.peel_to_tree()).ok();
+    let mut links: Vec<_> = index
+        .iter()
+        .filter(|entry| entry.mode == u32::from(FileMode::Link))
+        .map(|entry| PathBuf::from(String::from_utf8_lossy(&entry.path).into_owned()))
+        .collect();
+    // One just taken out of Git by hand is wiped by the next pull if the remote still has it.
+    if let Some(head) = &head {
+        let diff = repo.diff_tree_to_index(Some(head), Some(index), None)?;
+        links.extend(
+            diff.deltas()
+                .filter(|delta| delta.status() == Delta::Deleted)
+                .filter(|delta| delta.old_file().mode() == FileMode::Link)
+                .filter_map(|delta| delta.old_file().path().map(Path::to_path_buf)),
+        );
+    }
+
+    for link in links {
+        let path = native(&top.join(&link));
+        let target = match junction_target(&path) {
+            Ok(None) => continue,
+            Ok(Some(target)) => target,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+            Err(error) => bail!(
+                "{} can't be read, so nothing was committed. It may be a junction, which Git would \
+                 use to delete the files behind it. The reason: {error}.",
+                path.display()
+            ),
+        };
+        let before = Index::open(repo.index()?.path().unwrap_or(Path::new("")))?;
+        // Git itself may have followed the junction and tracked the files behind it.
+        let tracked = before
+            .iter()
+            .any(|entry| Path::new(&*String::from_utf8_lossy(&entry.path)).starts_with(&link))
+            || head
+                .as_ref()
+                .is_some_and(|head| head.get_path(&link).is_ok());
+        let shown = path.display();
+        let ignore_file = native(&top.join(".gitignore"));
+        let ignore_file = ignore_file.display();
+        let line = ignore_line_for(&link)?;
+        let steps = if tracked {
+            format!(
+                "Git already tracks it, so ignoring it isn't enough. First remove the junction in \
+                 Command Prompt or PowerShell with `cmd /c rmdir \"{shown}\"`, which keeps the files \
+                 in {}. Then sync again. To have it back once that sync has succeeded, first add \
+                 exactly this line to {ignore_file}, then make the junction again: `{line}`",
+                target.display()
+            )
+        } else {
+            format!(
+                "Move the junction out of the notes folder, or add exactly this line to \
+                 {ignore_file}: `{line}`. Then sync again."
+            )
+        };
+        bail!(
+            "{shown} is a junction, so nothing was committed. Don't run `git stash`, `git restore`, \
+             `git checkout` or `git reset` in the notes repository before you have fixed this: they \
+             can delete the files behind it. {steps}"
+        );
+    }
+    Ok(())
+}
+
+/// Git's paths use `/`, which Windows commands can take for an option.
+fn native(path: &Path) -> PathBuf {
+    path.components().collect()
+}
 
 /// `index` is what would be committed; `linked` are the folders `thoughts/` leads to.
 pub fn refuse_unproven(repo: &Repository, index: &Index, linked: &[PathBuf]) -> Result<()> {
@@ -29,9 +105,10 @@ pub fn refuse_unproven(repo: &Repository, index: &Index, linked: &[PathBuf]) -> 
                 file.path().map(Path::to_path_buf)
             })
     };
-    let Some(top) = repo.workdir() else {
+    let Some(top) = repo.workdir().map(native) else {
         bail!("The notes repository has no working folder");
     };
+    let top = top.as_path();
 
     let mut disk = Disk::new(top);
     let mut before = None;
@@ -74,9 +151,9 @@ pub fn refuse_unproven(repo: &Repository, index: &Index, linked: &[PathBuf]) -> 
                     continue;
                 }
                 Problem {
-                    folder: top.join(note.parent().unwrap_or(Path::new(""))),
+                    folder: native(&top.join(note.parent().unwrap_or(Path::new("")))),
                     what: "can't be tracked by Git",
-                    detail: format!("{} is still there.", top.join(&note).display()),
+                    detail: format!("{} is still there.", native(&top.join(&note)).display()),
                 }
             }
         };
@@ -121,15 +198,25 @@ pub fn refuse_missing_folders(top: &Path, linked: &[PathBuf], gone: &[PathBuf]) 
         {
             missing = above;
         }
-        let lost = gone.iter().filter(|note| is_under(note, missing)).count();
-        if lost > 0 {
+        let mut lost = gone.iter().filter(|note| is_under(note, missing));
+        if let Some(note) = lost.next() {
+            // Spelled the way Git tracks it, or Git may not find it.
+            let depth = missing.components().count();
+            let names: Vec<_> = note
+                .components()
+                .take(depth)
+                .map(|part| part.as_os_str().to_string_lossy())
+                .collect();
+            let restore = format!("git restore -- {}", shell_quote(&names.join("/")));
             bail!(
-                "The notes in {} are missing, so nothing was committed. Notes Git would \
-                 have recorded as deleted: {lost}. Bring the folder back, for example by reconnecting its \
-                 drive or with `git restore` in the notes repository, then sync again. If you \
-                 deleted them on purpose, run `hyprlayer thoughts uninit` in this repository \
-                 first, or commit the deletion in the notes repository.",
-                top.join(missing).display()
+                "The notes in {} are missing, so nothing was committed. Notes Git would have \
+                 recorded as deleted: {}. Bring the folder back, for example by reconnecting its \
+                 drive, or by running `{restore}` in {}, then sync again. If you deleted them on \
+                 purpose, run `hyprlayer thoughts uninit` in this repository first, or commit the \
+                 deletion in the notes repository.",
+                native(&top.join(missing)).display(),
+                lost.count() + 1,
+                native(top).display()
             );
         }
     }

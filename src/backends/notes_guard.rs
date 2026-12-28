@@ -381,22 +381,27 @@ fn is_linked_worktree(checkout: &Path) -> Result<bool> {
 
 /// `inside` is the way from a checkout's top folder to the worktree.
 fn exclude_line_for(inside: &Path) -> Result<String> {
-    let mut line = String::from("/");
+    Ok(ignore_line_for(inside)? + "/thoughts/")
+}
+
+/// No slash at the end: libgit2 takes a junction for a link, and such a line would miss it.
+pub fn ignore_line_for(inside: &Path) -> Result<String> {
+    let mut line = String::new();
     for part in inside.components() {
         let name = part
             .as_os_str()
             .to_str()
             .filter(|name| !name.contains(['\n', '\r']))
             .with_context(|| format!("{} can't be named in an ignore file", inside.display()))?;
+        line.push('/');
         for character in name.chars() {
             if matches!(character, '[' | '*' | '?' | '\\') {
                 line.push('\\');
             }
             line.push(character);
         }
-        line.push('/');
     }
-    Ok(line + "thoughts/")
+    Ok(line)
 }
 
 /// What is wrong with a checkout that has junctions, found without writing anything.

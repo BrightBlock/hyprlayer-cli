@@ -330,6 +330,7 @@ fn two_projects() -> Fixture {
 
 /// The desktop app may cut the message after its first sentence.
 fn assert_stop_is_clear(message: &str, folder: &str) {
+    let message = message.replace('\\', "/");
     let first = message.split(". ").next().unwrap();
     assert!(first.starts_with("Error: "), "{message}");
     assert!(first.contains(folder), "{folder}: {message}");
@@ -441,6 +442,12 @@ fn a_folder_of_notes_that_became_a_link_stops_the_sync_and_one_note_does_not() {
 #[test]
 fn notes_a_sparse_checkout_leaves_out_are_not_committed_as_deleted() {
     let f = two_projects();
+    // Microsoft's Git turns this on, and libgit2 can't read it.
+    git(
+        &f.profile,
+        &f.thoughts,
+        &["config", "index.sparse", "false"],
+    );
     let args = ["sparse-checkout", "set", "repos/myproj"];
     git(&f.profile, &f.thoughts, &args);
     assert!(!f.thoughts.join("repos/otherproj").exists());
@@ -578,4 +585,171 @@ fn init_does_not_put_empty_folders_where_notes_went_missing() {
         assert!(!f.thoughts.join("repos").join(project).exists());
     }
     assert!(lost.is_empty(), "{lost:?}");
+}
+
+/// The part of `message` between backticks that starts with `start`.
+fn printed(message: &str, start: &str) -> String {
+    let mut quoted = message.split('`').skip(1).step_by(2);
+    quoted
+        .find(|text| text.starts_with(start))
+        .unwrap_or_else(|| panic!("no {start}: {message}"))
+        .to_string()
+}
+
+/// Runs a command as someone would type it in `cwd`.
+fn type_in(f: &Fixture, cwd: &Path, line: &str) {
+    #[cfg(unix)]
+    let mut shell = Command::new("sh");
+    #[cfg(unix)]
+    shell.args(["-c", line]);
+    #[cfg(windows)]
+    let mut shell = Command::new("cmd");
+    #[cfg(windows)]
+    std::os::windows::process::CommandExt::raw_arg(&mut shell, format!("/C {line}"));
+    let out = isolate(&mut shell, &f.profile)
+        .current_dir(cwd)
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{line}: {}", stderr(&out));
+}
+
+#[test]
+fn the_restore_command_for_missing_notes_works_as_printed() {
+    for command in ["sync", "init"] {
+        let f = fixture();
+        let config = std::fs::read_to_string(&f.config).unwrap();
+        std::fs::write(&f.config, config.replace("\"repos\"", "\"my repos\"")).unwrap();
+        let init = || {
+            let config = f.config.to_str().unwrap();
+            let args = "thoughts init --yes --force --directory code --config-file";
+            let args: Vec<_> = args.split(' ').chain([config]).collect();
+            run_in(&f.profile, &f.code, &args)
+        };
+        let out = init();
+        assert!(out.status.success(), "{}", stderr(&out));
+        let note = f.thoughts.join("my repos/code/shared/a.md");
+        std::fs::write(&note, "note\n").unwrap();
+        assert!(f.sync().status.success());
+        std::fs::rename(f.thoughts.join("my repos"), f.profile.join("aside")).unwrap();
+        // Has to survive, because the command names only the missing folder.
+        f.note("seed.md", "edited\n");
+
+        let out = if command == "sync" { f.sync() } else { init() };
+        assert!(!out.status.success(), "{command} went on");
+        type_in(&f, &f.thoughts, &printed(&stderr(&out), "git restore"));
+
+        assert!(note.exists(), "{command}");
+        let seed = std::fs::read_to_string(f.thoughts.join("seed.md")).unwrap();
+        assert_eq!(seed, "edited\n");
+        let out = f.sync();
+        assert!(out.status.success(), "{}", stderr(&out));
+    }
+}
+
+/// Ways this could fail: only new junctions are seen, or only tracked ones; one that was untracked
+/// by hand is wiped by the pull; the printed steps reach the files, or don't end the block.
+#[cfg(windows)]
+#[test]
+fn a_junction_in_the_notes_is_never_committed_and_the_printed_steps_keep_its_files() {
+    let shown = "repos/myproj/shared/my ext";
+    for state in ["new", "committed", "untracked by hand"] {
+        let f = two_projects();
+        let behind = f.profile.join("behind");
+        std::fs::create_dir(&behind).unwrap();
+        std::fs::write(behind.join("only.md"), "only copy\n").unwrap();
+        let junction = f.thoughts.join("repos\\myproj\\shared\\my ext");
+        let make = || {
+            let line = format!(
+                "mklink /J \"{}\" \"{}\"",
+                junction.components().collect::<PathBuf>().display(),
+                behind.display()
+            );
+            type_in(&f, &f.profile, &line);
+        };
+        if state != "new" {
+            // What 1.6.5 commits; anything can stand in for the text of the link.
+            let blob = git(&f.profile, &f.thoughts, &["hash-object", "-w", "seed.md"]);
+            let entry = format!("120000,{blob},{shown}");
+            let args = ["update-index", "--add", "--cacheinfo", &entry];
+            git(&f.profile, &f.thoughts, &args);
+            git(&f.profile, &f.thoughts, &["commit", "--quiet", "-m", "old"]);
+            git(&f.profile, &f.thoughts, &["push", "--quiet"]);
+        }
+        make();
+        if state == "untracked by hand" {
+            let args = ["rm", "--quiet", "--cached", "--", shown];
+            git(&f.profile, &f.thoughts, &args);
+            f.note(".gitignore", &format!("/{shown}\n"));
+        }
+        // Makes the pull a real rebase, which is what reached the files.
+        f.commit_on_remote("theirs.md", "theirs\n");
+        let (head, remote) = (f.head(&f.thoughts), f.head(&f.remote));
+        let index = std::fs::read(f.thoughts.join(".git").join("index")).unwrap();
+        let safe = |step: &str| {
+            let text = std::fs::read_to_string(behind.join("only.md")).unwrap_or_default();
+            assert_eq!(text, "only copy\n", "{state}: lost by {step}");
+        };
+
+        let out = f.sync();
+        let message = stderr(&out);
+        assert!(!out.status.success(), "{state}: sync went on");
+        assert_stop_is_clear(&message, shown);
+        assert!(message.contains("Don't run `git stash`"), "{message}");
+        assert_eq!(message.contains("already tracks"), state != "new");
+        assert_eq!(f.head(&f.thoughts), head, "{state}");
+        assert_eq!(f.head(&f.remote), remote, "{state}");
+        let after = std::fs::read(f.thoughts.join(".git").join("index")).unwrap();
+        assert!(after == index, "{state}: the index changed");
+        safe("the stop");
+
+        let ignore = printed(&message, "/repos");
+        if state == "new" {
+            // Ignoring it alone is enough here.
+            f.note(".gitignore", &format!("{ignore}\n"));
+        } else {
+            type_in(&f, &f.profile, &printed(&message, "cmd /c rmdir"));
+            assert!(junction.symlink_metadata().is_err(), "{state}");
+            safe("the printed command");
+            let out = f.sync();
+            assert!(out.status.success(), "{state}: {}", stderr(&out));
+            f.note(".gitignore", &format!("{ignore}\n"));
+            make();
+        }
+        f.commit_on_remote("later.md", "later\n");
+        for _ in 0..2 {
+            let out = f.sync();
+            assert!(out.status.success(), "{state}: {}", stderr(&out));
+        }
+        safe("later syncs");
+        assert!(junction.join("only.md").exists(), "{state}");
+        assert!(!tracked(&f, &f.remote).contains("my ext"), "{state}");
+    }
+}
+
+#[test]
+fn a_sparse_index_is_explained_and_the_printed_commands_fix_it() {
+    let f = two_projects();
+    let args = ["sparse-checkout", "set", "--sparse-index", "repos/myproj"];
+    git(&f.profile, &f.thoughts, &args);
+    f.note("repos/myproj/shared/new.md", "new\n");
+    // Another Git command for this deletes ignored files outside the checkout.
+    f.note(".git/info/exclude", "ignored.md\n");
+    let ignored = f.thoughts.join("repos/otherproj/shared/ignored.md");
+    std::fs::create_dir_all(ignored.parent().unwrap()).unwrap();
+    std::fs::write(&ignored, "mine\n").unwrap();
+
+    let out = f.sync();
+    let message = stderr(&out);
+    assert!(!out.status.success(), "sync went on");
+    assert_stop_is_clear(&message, "sparse index");
+    for start in ["git config", "git update-index"] {
+        type_in(&f, &f.thoughts, &printed(&message, start));
+    }
+
+    let out = f.sync();
+    assert!(out.status.success(), "{}", stderr(&out));
+    let names = tracked(&f, &f.remote);
+    assert!(names.contains("repos/myproj/shared/new.md"), "{names}");
+    assert!(names.contains("repos/otherproj/shared/a.md"), "{names}");
+    assert!(ignored.exists());
 }

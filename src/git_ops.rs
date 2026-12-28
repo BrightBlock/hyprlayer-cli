@@ -86,9 +86,25 @@ impl GitRepo {
         Ok(!self.statuses()?.is_empty())
     }
 
+    /// Microsoft's Git makes sparse indexes by default, and libgit2 can't open them.
+    fn index(&self) -> Result<git2::Index> {
+        self.repo.index().map_err(|error| {
+            if !error.message().contains("'sdir'") {
+                return error.into();
+            }
+            // Not `sparse-checkout reapply`: it deletes ignored files outside the checkout.
+            anyhow::anyhow!(
+                "The notes repository in {} uses a sparse index, which Hyprlayer can't read, so \
+                 nothing was committed. Run `git config --worktree index.sparse false` there, then \
+                 `git update-index --force-write-index`, and try again.",
+                self.path.display()
+            )
+        })
+    }
+
     /// Unlike `has_changes`, skips what a commit wouldn't hold, such as notes a sparse checkout omits.
     pub fn has_staged_changes(&self) -> Result<bool> {
-        let index = self.repo.index()?;
+        let index = self.index()?;
         let head = self.repo.head().ok().map(|head| head.peel_to_tree());
         let diff = self
             .repo
@@ -98,7 +114,7 @@ impl GitRepo {
 
     /// Stops if any of `folders` is gone together with the notes tracked in it.
     pub fn refuse_missing_folders(&self, folders: &[PathBuf]) -> Result<()> {
-        let index = self.repo.index()?;
+        let index = self.index()?;
         let tracked: Vec<_> = index
             .iter()
             .filter(|entry| entry.flags_extended & SKIP_WORKTREE == 0)
@@ -109,7 +125,7 @@ impl GitRepo {
 
     /// Leaves the index on disk alone if a note that may still exist would be dropped.
     pub fn add_all(&self, linked: &[PathBuf]) -> Result<()> {
-        let mut index = self.repo.index()?;
+        let mut index = self.index()?;
         let left_out: Vec<_> = index
             .iter()
             .filter(|entry| entry.flags_extended & SKIP_WORKTREE != 0)
@@ -129,6 +145,7 @@ impl GitRepo {
                 index.add(&entry)?;
             }
         }
+        deletions::refuse_junctions(&self.repo, &index)?;
         deletions::refuse_unproven(&self.repo, &index, linked)?;
         index.write()?;
         Ok(())
@@ -136,7 +153,7 @@ impl GitRepo {
 
     pub fn commit(&self, message: &str) -> Result<()> {
         let tree_id = {
-            let mut index = self.repo.index()?;
+            let mut index = self.index()?;
             index.write()?;
             index.write_tree()?
         };

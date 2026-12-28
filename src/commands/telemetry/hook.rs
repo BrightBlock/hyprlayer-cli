@@ -136,7 +136,7 @@ fn hook_command() -> String {
 /// out of the quoted region. cmd.exe's metacharacters (`& | < > ^ %`)
 /// are inert inside double quotes.
 #[cfg(unix)]
-fn shell_quote(s: &str) -> String {
+pub fn shell_quote(s: &str) -> String {
     let mut out = String::with_capacity(s.len() + 2);
     out.push('\'');
     for ch in s.chars() {
@@ -151,7 +151,7 @@ fn shell_quote(s: &str) -> String {
 }
 
 #[cfg(windows)]
-fn shell_quote(s: &str) -> String {
+pub fn shell_quote(s: &str) -> String {
     format!("\"{s}\"")
 }
 
