@@ -1,11 +1,10 @@
 use anyhow::Result;
 use colored::Colorize;
-use std::collections::HashSet;
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
-use super::common::FilesystemDirs;
-use super::{BackendContext, StatusReport, ThoughtsBackend, common, notes_guard};
+use super::common::{FilesystemDirs, NotesRoot};
+use super::{BackendContext, StatusReport, ThoughtsBackend, common, notes_guard, search_copies};
 use crate::config::expand_path;
 use crate::git_ops::GitRepo;
 use crate::hooks;
@@ -47,7 +46,12 @@ impl ThoughtsBackend for GitBackend {
             ));
         }
 
-        create_search_directory(&thoughts_dir)?;
+        if let Some(problem) = refresh_search_copies(ctx)? {
+            eprintln!(
+                "{}",
+                format!("Warning: `thoughts/searchable/` was left as it is. {problem}").yellow()
+            );
+        }
 
         let expanded_repo = expand_path(&git.thoughts_repo);
         if !expanded_repo.exists() {
@@ -172,7 +176,17 @@ fn initialize_git_if_needed(thoughts_repo_root: &Path) -> Result<()> {
     GitRepo::init(thoughts_repo_root)?;
 
     let gitignore = "# OS files\n.DS_Store\nThumbs.db\n\n# Editor files\n.vscode/\n.idea/\n*.swp\n*.swo\n*~\n\n# Temporary files\n*.tmp\n*.bak\n";
-    fs::write(thoughts_repo_root.join(".gitignore"), gitignore)?;
+    let ignore_file = thoughts_repo_root.join(".gitignore");
+    if fs::symlink_metadata(&ignore_file).is_err() {
+        fs::write(&ignore_file, gitignore)?;
+    } else {
+        let patterns = gitignore
+            .lines()
+            .filter(|line| !line.is_empty() && !line.starts_with('#'));
+        for pattern in patterns {
+            notes_guard::add_exclude_line(&ignore_file, pattern)?;
+        }
+    }
 
     let git_repo = GitRepo::open(thoughts_repo_root)?;
     git_repo.add_all()?;
@@ -181,111 +195,64 @@ fn initialize_git_if_needed(thoughts_repo_root: &Path) -> Result<()> {
     Ok(())
 }
 
-fn find_files_following_symlinks(
-    dir: &Path,
-    base_dir: &Path,
-    visited: &mut HashSet<PathBuf>,
-) -> Result<Vec<PathBuf>> {
-    let mut files = Vec::new();
-
-    let real_path = fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
-    if visited.contains(&real_path) {
-        return Ok(files);
+/// Says why, if the copies had to stay; the notes themselves can still be synced then.
+fn refresh_search_copies(ctx: &BackendContext) -> Result<Option<String>> {
+    let thoughts_dir = ctx.code_repo.join("thoughts");
+    if !fs::symlink_metadata(&thoughts_dir)?.is_dir() {
+        return Ok(Some("`thoughts/` itself is a link or a file.".to_string()));
     }
-    visited.insert(real_path);
-
-    let entries = fs::read_dir(dir)?;
-
-    for entry in entries {
-        let entry = entry?;
-        let path = entry.path();
-        let file_name = entry.file_name();
-        let name = file_name.to_string_lossy();
-
-        if name.starts_with('.') || name == "CLAUDE.md" || name == "searchable" {
-            continue;
-        }
-
-        let file_type = entry.file_type()?;
-
-        let (is_dir, is_file) = if file_type.is_symlink() {
-            fs::metadata(&path)
-                .map(|m| (m.is_dir(), m.is_file()))
-                .unwrap_or((false, false))
-        } else {
-            (file_type.is_dir(), file_type.is_file())
-        };
-
-        if is_dir {
-            files.extend(find_files_following_symlinks(&path, base_dir, visited)?);
-        } else if is_file {
-            files.extend(path.strip_prefix(base_dir).ok().map(Path::to_path_buf));
-        }
-    }
-
-    Ok(files)
-}
-
-/// Keeps `.ignore`, which may be the person's own.
-fn clear_except_ignore(search_dir: &Path) -> Result<()> {
-    for entry in fs::read_dir(search_dir)? {
-        let entry = entry?;
-        if entry.file_name() == ".ignore" {
-            continue;
-        }
-        let kind = entry.file_type()?;
-        if kind.is_dir() {
-            fs::remove_dir_all(entry.path())?;
-        } else if kind.is_symlink() {
-            common::remove_link_if_present(&entry.path())?;
-        } else {
-            fs::remove_file(entry.path())?;
-        }
-    }
-    Ok(())
-}
-
-fn create_search_directory(thoughts_dir: &Path) -> Result<()> {
     let search_dir = thoughts_dir.join("searchable");
-    let guarded = notes_guard::is_guard(thoughts_dir);
+    if fs::symlink_metadata(&search_dir).is_ok_and(|metadata| metadata.is_file()) {
+        return Ok(Some("It is a file, not a folder.".to_string()));
+    }
+    for name in [ctx.effective.user.as_str(), "shared", "global"] {
+        let link = thoughts_dir.join(name);
+        if fs::symlink_metadata(&link).is_ok()
+            && let Err(error) = fs::metadata(&link)
+        {
+            return Ok(Some(format!("Couldn't read {}: {error}", link.display())));
+        }
+    }
+    // Stops the sync: Git would commit notes in an unreadable folder as deleted.
+    let notes = search_copies::list_notes(&thoughts_dir)?;
 
-    // Never opened when it's a link: clearing or `chmod -R` would reach the folder behind it.
+    // Never opened when it's a link: clearing would reach the folder behind it.
     if fs::symlink_metadata(&search_dir).is_ok_and(|metadata| metadata.is_symlink()) {
         common::remove_link_if_present(&search_dir)?;
     }
-    if search_dir.exists() {
-        #[cfg(unix)]
-        {
-            let _ = std::process::Command::new("chmod")
-                .args(["-R", "755"])
-                .arg(&search_dir)
-                .output();
-        }
-        if guarded {
-            clear_except_ignore(&search_dir)?;
-        } else {
-            fs::remove_dir_all(&search_dir)?;
-        }
-    }
+    let sources = search_copies::Sources::of(&thoughts_dir, &notes);
+    let roots: Vec<_> = NotesRoot::of(&ctx.effective.backend).into_iter().collect();
+    let kept = search_copies::clear(&search_dir, &sources, &roots);
 
     fs::create_dir_all(&search_dir)?;
-    if guarded {
-        notes_guard::keep_searchable(thoughts_dir);
+    if notes_guard::is_guard(&thoughts_dir) {
+        notes_guard::keep_searchable(&thoughts_dir);
     }
 
-    let mut visited = HashSet::new();
-    let all_files = find_files_following_symlinks(thoughts_dir, thoughts_dir, &mut visited)?;
-
-    for rel_path in all_files {
-        let source_path = thoughts_dir.join(&rel_path);
-        let target_path = search_dir.join(&rel_path);
-
-        if let Some(parent) = target_path.parent() {
+    let mut blocked = Vec::new();
+    for note in notes {
+        let copy = search_dir.join(&note);
+        // Checked above the copy too, so nothing is written through a person's link.
+        if copy
+            .ancestors()
+            .any(|path| kept.iter().any(|kept| kept == path))
+        {
+            blocked.push(copy);
+            continue;
+        }
+        if let Some(parent) = copy.parent() {
             fs::create_dir_all(parent)?;
         }
-
-        let _ = fs::canonicalize(&source_path).and_then(|real| fs::hard_link(real, &target_path));
+        let _ =
+            fs::canonicalize(thoughts_dir.join(&note)).and_then(|real| fs::hard_link(real, &copy));
     }
-
-    Ok(())
+    if !blocked.is_empty() {
+        eprintln!(
+            "{}\n{}",
+            "Search won't find these notes, because something Hyprlayer didn't make has their place:"
+                .yellow(),
+            common::list_paths(&blocked, ctx.code_repo)
+        );
+    }
+    Ok(None)
 }

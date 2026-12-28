@@ -206,6 +206,14 @@ impl BackendConfig {
         }
     }
 
+    pub fn filesystem_global_dir(&self) -> Option<&str> {
+        match self {
+            BackendConfig::Git(g) => Some(&g.global_dir),
+            BackendConfig::Obsidian(o) => Some(&o.global_dir),
+            BackendConfig::Notion(_) | BackendConfig::Anytype(_) => None,
+        }
+    }
+
     /// The on-disk path of a git-checkout thoughts repo. Used by telemetry
     /// org-config auto-pull to discover a GitHub remote. Git backend only —
     /// Obsidian / Notion / Anytype users use `hyprlayer telemetry config

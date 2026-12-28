@@ -2,7 +2,7 @@ use anyhow::Result;
 use std::fs;
 use std::path::Path;
 
-use crate::backends::{common, notes_guard};
+use crate::backends::common::{self, GuardAfter, NotesRoot};
 use crate::cli::UninitArgs;
 use crate::config::{HyprlayerConfig, get_current_repo_path};
 
@@ -23,44 +23,45 @@ pub fn uninit(args: UninitArgs) -> Result<()> {
     let hyprlayer_config = config.load_if_exists()?;
     let current_repo_str = current_repo.display().to_string();
 
-    let is_mapped = hyprlayer_config
-        .as_ref()
-        .and_then(|c| c.thoughts.as_ref())
+    let thoughts = hyprlayer_config.as_ref().and_then(|c| c.thoughts.as_ref());
+    let is_mapped = thoughts
         .map(|t| t.effective_config_for(&current_repo_str))
         .is_some_and(|e| e.mapped_name.is_some());
 
+    let has_thoughts = fs::symlink_metadata(&thoughts_dir).is_ok();
+
     // Filesystem backends leave a `thoughts/` directory; Notion/Anytype don't.
     // Treat either as evidence that this repo was set up.
-    if !force && !is_mapped && !thoughts_dir.exists() {
+    if !force && !is_mapped && !has_thoughts {
         return Err(anyhow::anyhow!(
             "Thoughts not configured for this repository. Use --force to override."
         ));
     }
 
-    if thoughts_dir.exists() {
-        let guarded = notes_guard::is_guard(&thoughts_dir);
-        if guarded {
-            common::remove_links_in(&thoughts_dir)?;
-        }
-        let searchable_dir = thoughts_dir.join("searchable");
-        // A link goes with `thoughts/` below; `chmod -R` could change the folder behind it.
-        let linked =
-            fs::symlink_metadata(&searchable_dir).is_ok_and(|metadata| metadata.is_symlink());
-        if searchable_dir.exists() && !linked {
-            #[cfg(unix)]
-            {
-                let _ = std::process::Command::new("chmod")
-                    .args(["-R", "755"])
-                    .arg(&searchable_dir)
-                    .output();
-            }
-            fs::remove_dir_all(&searchable_dir)?;
-        }
-        fs::remove_dir_all(&thoughts_dir)?;
-        if guarded {
+    if has_thoughts {
+        let roots: Vec<_> = thoughts
+            .iter()
+            .flat_map(|t| {
+                std::iter::once(&t.backend).chain(t.profiles.values().map(|p| &p.backend))
+            })
+            .filter_map(NotesRoot::of)
+            .collect();
+        let user = thoughts.map(|t| t.user.as_str());
+        let left = common::remove_thoughts(&thoughts_dir, &roots, user)?;
+        if !left.kept.is_empty() {
             println!(
-                "Left `/thoughts/` in this repository's info/exclude, because another worktree may need it."
+                "Kept these, because Hyprlayer can't tell that it made them:\n{}",
+                common::list_paths(&left.kept, &current_repo)
             );
+        }
+        match left.guard {
+            Some(GuardAfter::Removed) => println!(
+                "Left `/thoughts/` in this repository's info/exclude, because another worktree may need it."
+            ),
+            Some(GuardAfter::Kept) => println!(
+                "Kept `thoughts/.git`, because `thoughts/` may still hold a junction, and Git could delete files through it."
+            ),
+            None => {}
         }
     }
 

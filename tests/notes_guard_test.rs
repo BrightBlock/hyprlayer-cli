@@ -969,9 +969,10 @@ fn a_symlinked_path_or_a_ceiling_does_not_hide_the_checkout_around() {
 const RULE_ADVICE: &str = "Remove that rule, put the worktree outside that folder, or turn on Developer Mode (Settings > System > For developers). Then run `hyprlayer thoughts init` again.";
 
 fn rule_warning(top: &Path) -> String {
+    let top = top.canonicalize().unwrap().display().to_string();
     format!(
         "An ignore rule in {} brings this worktree's notes back. Once the worktree is removed, Git there can delete them. {RULE_ADVICE}",
-        top.canonicalize().unwrap().display()
+        top.trim_start_matches(r"\\?\")
     )
 }
 
@@ -1095,6 +1096,41 @@ fn rules_that_cannot_be_read_are_not_taken_for_safe_or_blamed() {
     assert!(warning.contains("Couldn't check"), "{warning}");
     assert!(warning.contains("Put the worktree outside that folder, or turn on Developer Mode"));
     assert!(!warning.contains("An ignore rule in"), "{warning}");
+}
+
+#[cfg(unix)]
+#[test]
+fn different_problems_in_the_checkouts_around_a_worktree_are_all_named() {
+    use std::os::unix::fs::PermissionsExt;
+    if git_is_too_old("different_problems_in_the_checkouts_around_a_worktree_are_all_named") {
+        return;
+    }
+    let r = repo();
+    let middle = r.worktree(&r.code, &r.code.join("a"));
+    let inner = r.worktree(&r.code, &middle.join("b"));
+    write(&middle.join(".gitignore"), "!thoughts/\n");
+    let rules = r.code.join(".gitignore");
+    write(&rules, "*.log\n");
+    std::fs::set_permissions(&rules, PermissionsExt::from_mode(0o000)).unwrap();
+    if std::fs::read(&rules).is_err() {
+        let warning = r.guard_at(&inner, true).expect("no warning");
+        assert!(warning.contains(&rule_warning(&middle)), "{warning}");
+        assert!(warning.contains("Couldn't check"), "{warning}");
+    }
+
+    // The walk stops at `broken`, past a checkout it could read.
+    let r = repo();
+    let broken = r.home.join("broken");
+    let middle = r.worktree(&r.code, &broken.join("a"));
+    let inner = r.worktree(&r.code, &middle.join("b"));
+    write(&broken.join(".git"), "gitdir: ./gone\n");
+    let warning = r.guard_at(&inner, true).expect("no warning");
+    assert!(warning.contains(ENCLOSED), "{warning}");
+    assert!(warning.contains("Couldn't tell"), "{warning}");
+    write(&middle.join(".gitignore"), "!thoughts/\n");
+    let warning = r.guard_at(&inner, true).expect("no warning");
+    assert!(warning.contains(&rule_warning(&middle)), "{warning}");
+    assert!(warning.contains("Couldn't tell"), "{warning}");
 }
 
 #[test]

@@ -281,3 +281,29 @@ fn a_sync_from_a_commit_hook_only_touches_the_notes_repo() {
         assert_eq!(git(&f.profile, checkout, &["ls-files"]), "a.txt");
     }
 }
+
+/// The rebase replaces the note and drops the version the search copy still holds.
+#[test]
+fn a_note_merged_by_the_pull_is_searchable_after_the_next_sync() {
+    let f = fixture();
+    let config = f.config.to_str().unwrap();
+    let args = "thoughts init --yes --force --directory code --config-file";
+    let args: Vec<_> = args.split(' ').chain([config]).collect();
+    let out = run_in(&f.profile, &f.code, &args);
+    assert!(out.status.success(), "{}", stderr(&out));
+    let name = "repos/code/shared/plan.md";
+    let body = |top: &str, end: &str| format!("{top}\n1\n2\n3\n4\n5\n6\n7\n8\n{end}\n");
+    f.note(name, &body("top", "end"));
+    assert!(f.sync().status.success());
+
+    f.commit_on_remote(name, &body("theirs", "end"));
+    f.note(name, &body("top", "ours"));
+    for _ in 0..2 {
+        let out = f.sync();
+        assert!(out.status.success(), "{}", stderr(&out));
+    }
+
+    let copy = f.code.join("thoughts/searchable/shared/plan.md");
+    let copy = std::fs::read_to_string(copy).unwrap();
+    assert_eq!(copy.replace('\r', ""), body("theirs", "ours"));
+}
