@@ -14,7 +14,7 @@ const TELEMETRY_FLUSH_INTERVAL_SECS: i64 = 5 * 60;
 const INSTALL_METHOD_ENV: &str = "HYPRLAYER_INSTALL_METHOD";
 const INSTALL_METHOD_MARKER: &str = "hyprlayer.install-method";
 /// Set for the command that runs again after an update, so it can't update again.
-const JUST_UPDATED_ENV: &str = "HYPRLAYER_JUST_UPDATED";
+pub(crate) const JUST_UPDATED_ENV: &str = "HYPRLAYER_JUST_UPDATED";
 /// The install marker outlives a self-built binary copied over the installed one.
 const RELEASE_BUILD: bool = option_env!("HYPRLAYER_RELEASE_BUILD").is_some();
 
@@ -258,7 +258,7 @@ pub fn run_startup_checks(
         return;
     }
 
-    let release_outcome = check_release_in(&mut cfg, now);
+    let release_outcome = check_release_in(&mut cfg, now, &config_path);
 
     // Before the telemetry flush, which would start the new binary from this old one.
     if let ReleaseCheckOutcome::AutoUpdated { new_version, exe } = release_outcome {
@@ -346,7 +346,11 @@ fn maybe_flush_telemetry_in(
 }
 
 /// Bump `last_version_check` on every network attempt.
-fn check_release_in(cfg: &mut config::HyprlayerConfig, now: i64) -> ReleaseCheckOutcome {
+fn check_release_in(
+    cfg: &mut config::HyprlayerConfig,
+    now: i64,
+    config_path: &Path,
+) -> ReleaseCheckOutcome {
     if env::var_os(JUST_UPDATED_ENV).is_some() {
         return ReleaseCheckOutcome::Throttled;
     }
@@ -370,6 +374,8 @@ fn check_release_in(cfg: &mut config::HyprlayerConfig, now: i64) -> ReleaseCheck
         install_method: method,
     };
     if is_release_build() && should_auto_update(cfg.auto_update, &method) {
+        // Saved first, so a run that is stopped here doesn't download again on the next command.
+        let _ = cfg.save(config_path);
         // Read first: once replaced, Linux reports the old file's path as deleted.
         let exe = env::current_exe().map_err(anyhow::Error::from);
         match exe.and_then(|exe| crate::commands::self_update::run_silent(&info).map(|()| exe)) {
@@ -378,6 +384,11 @@ fn check_release_in(cfg: &mut config::HyprlayerConfig, now: i64) -> ReleaseCheck
                     new_version: info.latest,
                     exe,
                 };
+            }
+            // No notification: its advice would install the version that doesn't start.
+            Err(e) if e.is::<crate::commands::self_update::WontStart>() => {
+                eprintln!("{e}");
+                return ReleaseCheckOutcome::Checked;
             }
             Err(e) => eprintln!("Auto-update failed ({e}); falling back to notification."),
         }

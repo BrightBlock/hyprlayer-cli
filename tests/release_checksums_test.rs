@@ -618,6 +618,16 @@ fn binary_name() -> Option<&'static str> {
     }
 }
 
+/// A new binary that starts, which an update checks first, and differs from the old one.
+fn next_binary() -> Vec<u8> {
+    if cfg!(unix) {
+        return b"#!/bin/sh\nexit 0\n".to_vec();
+    }
+    let mut binary = std::fs::read(hyprlayer_bin()).unwrap();
+    binary.extend(b"next");
+    binary
+}
+
 /// Updates a throwaway copy of the CLI, because a successful run replaces its own file.
 fn self_update(github: &GitHub, case: &str, args: &[&str]) -> (tempfile::TempDir, PathBuf, Run) {
     let (dir, home) = isolated_dirs();
@@ -633,19 +643,20 @@ fn self_update(github: &GitHub, case: &str, args: &[&str]) -> (tempfile::TempDir
 #[test]
 fn self_update_installs_the_listed_binary_without_the_api() {
     let Some(name) = binary_name() else { return };
+    let binary = next_binary();
     let github = GitHub::start();
     github.latest_is("99.0.0");
-    github.asset("99.0.0", name, reply(200, NEW_BINARY));
+    github.asset("99.0.0", name, reply(200, binary.clone()));
     github.asset(
         "99.0.0",
         "SHA256SUMS",
-        reply(200, sums([(name, NEW_BINARY)])),
+        reply(200, sums([(name, binary.as_slice())])),
     );
 
     let (_dir, exe, run) = self_update(&github, "update installed", &[]);
 
     assert!(run.ok, "{}", run.stderr);
-    assert_eq!(std::fs::read(exe).unwrap(), NEW_BINARY);
+    assert_eq!(std::fs::read(exe).unwrap(), binary);
     assert_eq!(github.requests(), ["latest", "SHA256SUMS", name]);
 }
 
@@ -687,15 +698,16 @@ fn self_update_keeps_the_old_binary_when_the_new_one_cannot_be_verified() {
 #[test]
 fn self_update_to_a_release_without_a_checksum_file_uses_the_api() {
     let Some(name) = binary_name() else { return };
+    let binary = next_binary();
     let github = GitHub::start();
     github.latest_is("99.0.0");
-    github.asset("99.0.0", name, reply(200, NEW_BINARY));
-    github.api_release("99.0.0", reply(200, api_body([(name, NEW_BINARY)])));
+    github.asset("99.0.0", name, reply(200, binary.clone()));
+    github.api_release("99.0.0", reply(200, api_body([(name, binary.as_slice())])));
 
     let (_dir, exe, run) = self_update(&github, "update older release", &[]);
 
     assert!(run.ok, "{}", run.stderr);
-    assert_eq!(std::fs::read(exe).unwrap(), NEW_BINARY);
+    assert_eq!(std::fs::read(exe).unwrap(), binary);
 }
 
 #[test]
@@ -781,7 +793,10 @@ const RERUN_LINE: &str = "please re-run your command";
 #[cfg(unix)]
 #[test]
 fn a_startup_update_runs_the_command_with_the_new_binary() {
-    let script = b"#!/bin/sh\nprintf '%s|' \"$@\"\necho\npwd -P\ncat\necho warned >&2\nexit 7\n";
+    // The check before the swap must stay silent, take no input and run beside the old binary.
+    let script = b"#!/bin/sh\nif [ \"$1\" = --version ]; then echo noise; echo noise >&2; cat\n\
+        case $0 in */.hyprlayer/bin/*) ;; *) exit 1;; esac\n\
+        [ \"$HYPRLAYER_JUST_UPDATED\" = 1 ]; exit; fi\nprintf '%s|' \"$@\"\necho\npwd -P\ncat\necho warned >&2\nexit 7\n";
     let Some(github) = serve_update(script) else {
         return;
     };
@@ -801,6 +816,7 @@ fn a_startup_update_runs_the_command_with_the_new_binary() {
     let expected = format!("{args}\n{}\ntyped input", cwd.display());
     assert_eq!(run.stdout, expected, "{}", run.stderr);
     assert!(run.stderr.contains("warned"), "{}", run.stderr);
+    assert!(!run.stderr.contains("noise"), "{}", run.stderr);
     assert_eq!(run.code, Some(7));
 }
 
@@ -852,13 +868,63 @@ fn a_startup_update_never_repeats_itself() {
 #[cfg(unix)]
 #[test]
 fn a_new_binary_that_cannot_start_fails_the_command() {
-    let Some(github) = serve_update(b"#!/no/such/interpreter\n") else {
+    let installed = Installed::new();
+    let shell = installed.home.join("sh");
+    std::os::unix::fs::symlink("/bin/sh", &shell).unwrap();
+    // Starts once, for the check, and never again.
+    let script = format!("#!{0}\nrm '{0}'\n", shell.display());
+    let Some(github) = serve_update(script.as_bytes()) else {
         return;
     };
-    let installed = Installed::new();
     let run = installed.hook_status(&github, "startup cannot start", as_released);
     assert!(!run.ok && run.stdout.is_empty(), "{}", run.stdout);
     assert!(run.stderr.contains("99.0.0"), "{}", run.stderr);
+}
+
+/// The old binary and its marker, with nothing staged beside them.
+#[track_caller]
+fn assert_kept(installed: &Installed) {
+    assert!(std::fs::read(&installed.exe).unwrap() == std::fs::read(hyprlayer_bin()).unwrap());
+    let names = std::fs::read_dir(installed.exe.parent().unwrap()).unwrap();
+    assert_eq!(names.count(), 2, "only the binary and its marker remain");
+}
+
+#[test]
+fn a_new_binary_that_does_not_start_is_never_swapped_in() {
+    let mut cases = vec![("garbage", NEW_BINARY)];
+    if cfg!(unix) {
+        cases.push(("no loader", b"#!/no/such/interpreter\n"));
+        cases.push(("fails", b"#!/bin/sh\nexit 3\n"));
+        cases.push(("crashes", b"#!/bin/sh\nkill -9 $$\n"));
+    }
+    for (case, binary) in cases {
+        let Some(github) = serve_update(binary) else {
+            return;
+        };
+        let installed = Installed::new();
+        let case = format!("does not start {case}");
+        let first = installed.hook_status(&github, &case, as_released);
+        assert_eq!(github.requests().len(), 3, "{:?}", github.requests());
+        assert!(first.stderr.contains("99.0.0"), "{}", first.stderr);
+        assert_kept(&installed);
+
+        // The same day, neither the check nor the download is repeated.
+        let second = installed.hook_status(&github, &format!("{case} again"), as_released);
+        assert_eq!(github.requests().len(), 3, "{:?}", github.requests());
+        assert!(first.ok && !first.stdout.is_empty(), "{}", first.stderr);
+        assert_eq!((first.stdout, first.code), (second.stdout, second.code));
+
+        let (exe, home) = (&installed.exe, &installed.home);
+        let asked = run_against(
+            &github,
+            &format!("{case} asked"),
+            exe,
+            home,
+            &["self-update"],
+        );
+        assert!(!asked.ok && asked.stdout.is_empty(), "{}", asked.stdout);
+        assert_kept(&installed);
+    }
 }
 
 #[test]
@@ -878,7 +944,7 @@ fn a_self_built_binary_in_the_installer_folder_is_not_replaced_at_startup() {
 
 #[test]
 fn an_update_clears_what_earlier_ones_left_behind() {
-    let Some(github) = serve_update(NEW_BINARY) else {
+    let Some(github) = serve_update(&next_binary()) else {
         return;
     };
     let installed = Installed::new();
@@ -952,7 +1018,7 @@ fn an_update_clears_what_earlier_ones_left_behind() {
 #[test]
 fn a_binary_held_open_is_left_alone() {
     use std::os::windows::fs::OpenOptionsExt;
-    let github = serve_update(NEW_BINARY).unwrap();
+    let github = serve_update(&next_binary()).unwrap();
     let installed = Installed::new();
     const FILE_SHARE_READ: u32 = 1;
     let held = std::fs::File::options()
@@ -970,52 +1036,48 @@ fn a_binary_held_open_is_left_alone() {
     );
     drop(held);
     assert!(!run.ok, "{}", run.stdout);
-    assert!(std::fs::read(&installed.exe).unwrap() == std::fs::read(hyprlayer_bin()).unwrap());
-    let names = std::fs::read_dir(installed.exe.parent().unwrap()).unwrap();
-    assert_eq!(names.count(), 2, "only the binary and its marker remain");
+    assert_kept(&installed);
 }
 
-/// Holding the staged file open fails the second rename, whenever this wins the race to it.
+/// Something like a virus scanner holds the new binary in a way that forbids renaming it.
 #[cfg(windows)]
 #[test]
-fn a_failed_swap_puts_the_old_binary_back() {
+fn a_new_binary_that_stays_locked_leaves_the_old_one_in_place() {
     use std::os::windows::fs::OpenOptionsExt;
-    let github = serve_update(&vec![7; 64 * 1024 * 1024]).unwrap();
-    let mut failures = 0;
-    for _ in 0..5 {
-        let installed = Installed::new();
-        let done = AtomicBool::new(false);
-        let args = ["self-update"];
-        let run = std::thread::scope(|scope| {
-            scope.spawn(|| {
-                let mut held = Vec::new();
-                while !done.load(Ordering::SeqCst) {
-                    let names = std::fs::read_dir(installed.exe.parent().unwrap()).unwrap();
-                    for path in names.flatten().map(|entry| entry.path()) {
-                        if held.is_empty() && path.to_string_lossy().ends_with("-new.exe") {
-                            // Shares reading and writing, not deleting or renaming.
-                            held.extend(
-                                std::fs::File::options().read(true).share_mode(3).open(path),
-                            );
-                        }
+    const SHARE_ALL_BUT_DELETE: u32 = 3;
+    let github = serve_update(&next_binary()).unwrap();
+    let installed = Installed::new();
+    let bin = installed.exe.parent().unwrap();
+    let done = AtomicBool::new(false);
+    let (run, held) = std::thread::scope(|scope| {
+        let holder = scope.spawn(|| {
+            while !done.load(Ordering::SeqCst) {
+                for path in std::fs::read_dir(bin).unwrap().flatten().map(|e| e.path()) {
+                    let mut options = std::fs::File::options();
+                    options.read(true).share_mode(SHARE_ALL_BUT_DELETE);
+                    if path.to_string_lossy().ends_with("-new.exe")
+                        && let Ok(file) = options.open(path)
+                    {
+                        return Some(file);
                     }
                 }
-            });
-            let run = run_against(
-                &github,
-                "update rolled back",
-                &installed.exe,
-                &installed.home,
-                &args,
-            );
-            done.store(true, Ordering::SeqCst);
-            run
+            }
+            None
         });
-        let old = std::fs::read(&installed.exe).unwrap() == std::fs::read(hyprlayer_bin()).unwrap();
-        assert_eq!(old, !run.ok, "{}", run.stderr);
-        failures += u32::from(old);
-    }
-    eprintln!("the swap failed and was undone {failures} times out of 5");
+        let (exe, home) = (&installed.exe, &installed.home);
+        let run = run_against(
+            &github,
+            "update new one locked",
+            exe,
+            home,
+            &["self-update"],
+        );
+        done.store(true, Ordering::SeqCst);
+        (run, holder.join().unwrap())
+    });
+    assert!(held.is_some(), "never held the new binary");
+    assert!(!run.ok, "{}", run.stdout);
+    assert!(std::fs::read(&installed.exe).unwrap() == std::fs::read(hyprlayer_bin()).unwrap());
 }
 
 /// A stand-in `scoop.cmd`, the only form Scoop has that Windows can start.
@@ -1219,6 +1281,7 @@ fn a_renamed_repo_still_offers_updates() {
 #[test]
 fn a_renamed_repo_still_installs() {
     let Some(name) = binary_name() else { return };
+    let binary = next_binary();
     let to = "BrightBlock/hyprlayer-core";
     let github = GitHub::start();
     let serve = |version: &str, name: &str, body: Vec<u8>| {
@@ -1229,11 +1292,11 @@ fn a_renamed_repo_still_installs() {
     rename(&github, to, "releases/latest");
     let tag = format!("{}/{to}/releases/tag/v99.0.0", here(&github));
     latest_of(&github, to, &tag);
-    serve("99.0.0", name, NEW_BINARY.to_vec());
+    serve("99.0.0", name, binary.clone());
     serve(
         "99.0.0",
         "SHA256SUMS",
-        sums([(name, NEW_BINARY)]).into_bytes(),
+        sums([(name, binary.as_slice())]).into_bytes(),
     );
     for (name, bytes) in bundles() {
         serve(VERSION, name, bytes.clone());
@@ -1255,7 +1318,7 @@ fn a_renamed_repo_still_installs() {
 
     let (_dir, exe, run) = self_update(&github, "update renamed", &[]);
     assert!(run.ok, "{}", run.stderr);
-    assert_eq!(std::fs::read(exe).unwrap(), NEW_BINARY);
+    assert_eq!(std::fs::read(exe).unwrap(), binary);
 }
 
 #[test]
