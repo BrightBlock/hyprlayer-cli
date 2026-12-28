@@ -106,7 +106,7 @@ fn fetch_release_page(limit: u32) -> Result<String> {
         "{}/releases?per_page={limit}",
         agents::github_api_repo_url()
     );
-    http::get_text_capped(&url, RELEASES_TIMEOUT, MAX_RELEASES_RESPONSE_BYTES)
+    http::get_github_api(&url, RELEASES_TIMEOUT, MAX_RELEASES_RESPONSE_BYTES)
         .map_err(|e| anyhow::anyhow!("Unable to fetch the release list from GitHub: {e}"))
 }
 

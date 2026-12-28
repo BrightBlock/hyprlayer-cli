@@ -104,13 +104,25 @@ jobs:
           mkdir -p artifacts
           cp dist/hyprlayer-assets-*.tar.gz artifacts/
 
+      # Installed CLIs verify downloads against this instead of GitHub's rate-limited API.
+      - name: Write checksums
+        run: |
+          cd artifacts
+          ls hyprlayer-{x86_64,aarch64}-unknown-linux-gnu hyprlayer-aarch64-apple-darwin \
+            hyprlayer-x86_64-pc-windows-msvc.exe \
+            hyprlayer-assets-{claude,codex}-"${GITHUB_REF_NAME#v}".tar.gz
+          # Written elsewhere first, or the glob would list the file itself.
+          sha256sum -- * > ../SHA256SUMS
+          mv ../SHA256SUMS .
+          cat SHA256SUMS
+
       - name: Create release
         uses: softprops/action-gh-release@v3
         with:
           generate_release_notes: true
           # A semver prerelease always carries a `-` (v1.6.0-rc.1). Flagging it
           # keeps it out of `/releases/latest`, which is what the CLI's own
-          # update check polls (`src/version_source.rs:33`) — an unflagged
+          # update check reads (`src/version_source.rs`) — an unflagged
           # prerelease would otherwise be offered to every installed user.
           prerelease: ${{ contains(github.ref_name, '-') }}
           files: artifacts/*

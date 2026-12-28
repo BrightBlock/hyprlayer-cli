@@ -9,6 +9,7 @@ use crate::agents;
 use crate::cli::SelfUpdateArgs;
 use crate::http;
 use crate::integrity;
+use crate::release;
 use crate::version::{self, InstallMethod, UpdateInfo};
 use crate::version_source;
 
@@ -16,11 +17,6 @@ use crate::version_source;
 /// is plenty of headroom and stops a hostile/misconfigured source from
 /// streaming gigabytes into the temp dir before we verify the digest.
 const MAX_BINARY_BYTES: u64 = 200 * 1024 * 1024;
-
-/// Release-API responses for a single tag run a few KB. 1 MiB is two orders
-/// of magnitude over what GitHub actually returns and still prevents a
-/// hostile or misconfigured source from buffering an unbounded `String`.
-const MAX_RELEASE_API_BYTES: u64 = 1024 * 1024;
 
 pub fn run(args: SelfUpdateArgs) -> Result<()> {
     let method = InstallMethod::detect();
@@ -171,11 +167,11 @@ fn direct_update(info: &UpdateInfo, quiet: bool) -> Result<()> {
     let tag = format!("v{}", info.latest);
     let bin_url = format!("{}/{tag}/{asset}", agents::github_release_download_base());
 
-    let api_url = format!("{}/releases/tags/{tag}", agents::github_api_repo_url());
-    let release_body =
-        http::get_text_capped(&api_url, Duration::from_secs(15), MAX_RELEASE_API_BYTES)
-            .context("Unable to fetch release metadata from GitHub")?;
-    let digests = integrity::digests_from_release_json(&release_body);
+    let digests = match release::checksum_file_digests(&tag)? {
+        Some(digests) => digests,
+        None => release::api_digests(&tag)
+            .map_err(|e| anyhow!("Unable to fetch release metadata from GitHub: {e}"))?,
+    };
     let expected = digests.get(&asset).ok_or_else(|| {
         anyhow!(
             "GitHub release `{tag}` exposes no SHA256 digest for asset `{asset}`. \

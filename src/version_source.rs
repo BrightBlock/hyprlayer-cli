@@ -5,14 +5,16 @@
 
 use crate::agents;
 use crate::http;
+use crate::release;
 use crate::version::InstallMethod;
 use serde::Deserialize;
 use std::io::{Read as _, Seek as _, SeekFrom};
 use std::process::{Command, Stdio};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use wait_timeout::ChildExt;
 
 const VERSION_SOURCE_TIMEOUT: Duration = Duration::from_secs(5);
+const MAX_RELEASE_HOPS: usize = 3;
 /// Per-PM probe cap. Wide enough for a warm `brew outdated` / `winget upgrade`,
 /// tight enough that a hung child can't extend startup beyond ~10s.
 const PACKAGE_MANAGER_TIMEOUT: Duration = Duration::from_secs(10);
@@ -26,11 +28,6 @@ pub fn latest_available_for(method: &InstallMethod) -> Option<String> {
         InstallMethod::Winget => winget_cli_version(),
         InstallMethod::WindowsInstaller | InstallMethod::Unknown => github_release_version(),
     }
-}
-
-/// Resolve the URL for the GitHub releases-latest API endpoint.
-fn github_releases_latest_url() -> String {
-    format!("{}/releases/latest", agents::github_api_repo_url())
 }
 
 /// Bounded by `PACKAGE_MANAGER_TIMEOUT` — a hung `brew` / `winget` can't
@@ -158,20 +155,56 @@ fn strip_aur_pkgrel(raw: &str) -> Option<String> {
     }
 }
 
+enum Hop<'a> {
+    Latest,
+    Tag(&'a str),
+}
+
+/// The web page redirects to the latest full release's tag, at no API cost.
+/// A renamed repo adds a hop to its new address first.
 fn github_release_version() -> Option<String> {
-    let body = http::get_text(&github_releases_latest_url(), VERSION_SOURCE_TIMEOUT).ok()?;
-    parse_github_release(&body)
+    let deadline = Instant::now() + VERSION_SOURCE_TIMEOUT;
+    let mut url = format!("{}/{}/releases/latest", release::web_base(), agents::REPO);
+    for _ in 0..MAX_RELEASE_HOPS {
+        // One budget for every hop, since this can run at startup.
+        let left = deadline.checked_duration_since(Instant::now())?;
+        let target = http::redirect_target(&url, left).ok()??;
+        match release_hop(&target)? {
+            Hop::Tag(version) => return Some(version.to_string()),
+            Hop::Latest => url = target,
+        }
+    }
+    None
 }
 
-#[derive(Deserialize)]
-struct GitHubRelease {
-    tag_name: String,
+/// A redirect within GitHub's release pages, for any repo; `None` for anywhere else.
+fn release_hop(target: &str) -> Option<Hop<'_>> {
+    // The slash ends the host, so `github.com.example.com` and `github.com@…` don't pass.
+    let path = target
+        .strip_prefix(&release::web_base())?
+        .strip_prefix('/')?;
+    let parts: Vec<&str> = path.split('/').collect();
+    let (owner, repo, hop) = match parts[..] {
+        [owner, repo, "releases", "latest"] => (owner, repo, Hop::Latest),
+        [owner, repo, "releases", "tag", tag] => {
+            let version = tag.trim_start_matches('v');
+            // It goes into download URLs and a `cargo install` command.
+            if !is_plain(version, ".-") || !is_semverish(version) {
+                return None;
+            }
+            (owner, repo, Hop::Tag(version))
+        }
+        _ => return None,
+    };
+    let named = |s: &str| is_plain(s, ".-_") && !matches!(s, "." | "..");
+    (named(owner) && named(repo)).then_some(hop)
 }
 
-fn parse_github_release(body: &str) -> Option<String> {
-    let release: GitHubRelease = serde_json::from_str(body).ok()?;
-    let v = release.tag_name.trim_start_matches('v').to_string();
-    if is_semverish(&v) { Some(v) } else { None }
+/// Non-empty ASCII letters and digits, plus `extra`.
+fn is_plain(s: &str, extra: &str) -> bool {
+    !s.is_empty()
+        && s.chars()
+            .all(|c| c.is_ascii_alphanumeric() || extra.contains(c))
 }
 
 fn winget_cli_version() -> Option<String> {
@@ -280,26 +313,6 @@ mod tests {
     }
 
     #[test]
-    fn parses_github_release() {
-        let body = r#"{ "tag_name": "v1.6.0", "name": "v1.6.0" }"#;
-        assert_eq!(parse_github_release(body), Some("1.6.0".to_string()));
-    }
-
-    #[test]
-    fn github_release_accepts_no_v_prefix() {
-        let body = r#"{ "tag_name": "1.6.0" }"#;
-        assert_eq!(parse_github_release(body), Some("1.6.0".to_string()));
-    }
-
-    #[test]
-    fn github_release_malformed_input_returns_none() {
-        assert_eq!(parse_github_release(""), None);
-        assert_eq!(parse_github_release("not json"), None);
-        assert_eq!(parse_github_release(r#"{ "tag_name": "" }"#), None);
-        assert_eq!(parse_github_release(r#"{ "tag_name": "nightly" }"#), None);
-    }
-
-    #[test]
     fn parses_winget_upgrade_table() {
         let body = r#"
 Name      Id                    Version Available Source
@@ -315,14 +328,6 @@ Hyprlayer BrightBlock.Hyprlayer 1.5.5   1.6.0     winget
         assert_eq!(
             parse_winget_upgrade("Other App Other.App 1.0.0 2.0.0 winget"),
             None
-        );
-    }
-
-    #[test]
-    fn cargo_uses_github_release_parser() {
-        assert_eq!(
-            parse_github_release(r#"{ "tag_name": "v1.6.0" }"#),
-            Some("1.6.0".to_string())
         );
     }
 
