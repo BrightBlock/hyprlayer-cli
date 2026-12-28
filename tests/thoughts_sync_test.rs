@@ -496,7 +496,7 @@ fn notes_missing_because_their_folder_is_gone_are_not_committed_as_deleted() {
             }
             let message = stderr(&out);
             assert_stop_is_clear(&message, remove);
-            for part in ["git restore", "uninit"] {
+            for part in ["restore -- ", "uninit"] {
                 assert!(message.contains(part), "{part}: {message}");
             }
 
@@ -618,7 +618,7 @@ fn the_restore_command_for_missing_notes_works_as_printed() {
     for command in ["sync", "init"] {
         let f = fixture();
         let config = std::fs::read_to_string(&f.config).unwrap();
-        std::fs::write(&f.config, config.replace("\"repos\"", "\"my repos\"")).unwrap();
+        std::fs::write(&f.config, config.replace("\"repos\"", "\"my notes[1]\"")).unwrap();
         let init = || {
             let config = f.config.to_str().unwrap();
             let args = "thoughts init --yes --force --directory code --config-file";
@@ -627,32 +627,47 @@ fn the_restore_command_for_missing_notes_works_as_printed() {
         };
         let out = init();
         assert!(out.status.success(), "{}", stderr(&out));
-        let note = f.thoughts.join("my repos/code/shared/a.md");
+        let note = f.thoughts.join("my notes[1]/code/shared/a.md");
         std::fs::write(&note, "note\n").unwrap();
+        // Read as a pattern, the missing folder's name matches this file.
+        let lookalike = f.thoughts.join("my notes1");
+        std::fs::write(&lookalike, "saved\n").unwrap();
         assert!(f.sync().status.success());
-        std::fs::rename(f.thoughts.join("my repos"), f.profile.join("aside")).unwrap();
+        std::fs::rename(f.thoughts.join("my notes[1]"), f.profile.join("aside")).unwrap();
         // Has to survive, because the command names only the missing folder.
         f.note("seed.md", "edited\n");
+        std::fs::write(&lookalike, "edited\n").unwrap();
 
         let out = if command == "sync" { f.sync() } else { init() };
         assert!(!out.status.success(), "{command} went on");
-        type_in(&f, &f.thoughts, &printed(&stderr(&out), "git restore"));
+        type_in(&f, &f.thoughts, &printed(&stderr(&out), "git "));
 
         assert!(note.exists(), "{command}");
-        let seed = std::fs::read_to_string(f.thoughts.join("seed.md")).unwrap();
-        assert_eq!(seed, "edited\n");
+        for file in [f.thoughts.join("seed.md"), lookalike] {
+            let text = std::fs::read_to_string(&file).unwrap();
+            assert_eq!(text, "edited\n", "{command}: {}", file.display());
+        }
         let out = f.sync();
         assert!(out.status.success(), "{}", stderr(&out));
     }
 }
 
 /// Ways this could fail: only new junctions are seen, or only tracked ones; one that was untracked
-/// by hand is wiped by the pull; the printed steps reach the files, or don't end the block.
+/// by hand is wiped by the pull; the printed steps reach the files, or don't end the block;
+/// libgit2 fails first, when the tracked link or note no longer matches what is on disk.
 #[cfg(windows)]
 #[test]
 fn a_junction_in_the_notes_is_never_committed_and_the_printed_steps_keep_its_files() {
     let shown = "repos/myproj/shared/my ext";
-    for state in ["new", "committed", "untracked by hand"] {
+    for state in [
+        "new",
+        "same target",
+        "other target",
+        "text file",
+        "tracked note",
+        "beside a new one",
+        "untracked by hand",
+    ] {
         let f = two_projects();
         let behind = f.profile.join("behind");
         std::fs::create_dir(&behind).unwrap();
@@ -666,20 +681,50 @@ fn a_junction_in_the_notes_is_never_committed_and_the_printed_steps_keep_its_fil
             );
             type_in(&f, &f.profile, &line);
         };
+        if state != "same target" && state != "new" {
+            // What Git sets without Developer Mode, where libgit2 reads a link as a text file.
+            let args = ["config", "core.symlinks", "false"];
+            git(&f.profile, &f.thoughts, &args);
+        }
         if state != "new" {
-            // What 1.6.5 commits; anything can stand in for the text of the link.
-            let blob = git(&f.profile, &f.thoughts, &["hash-object", "-w", "seed.md"]);
-            let entry = format!("120000,{blob},{shown}");
+            let text = match state {
+                "same target" => behind.display().to_string(),
+                _ => "/Users/someone/elsewhere".to_string(),
+            };
+            let file = f.profile.join("text");
+            std::fs::write(&file, text).unwrap();
+            let args = ["hash-object", "-w", "--no-filters", file.to_str().unwrap()];
+            let blob = git(&f.profile, &f.thoughts, &args);
+            let mode = if state == "tracked note" {
+                "100644"
+            } else {
+                "120000"
+            };
+            let entry = format!("{mode},{blob},{shown}");
             let args = ["update-index", "--add", "--cacheinfo", &entry];
             git(&f.profile, &f.thoughts, &args);
             git(&f.profile, &f.thoughts, &["commit", "--quiet", "-m", "old"]);
             git(&f.profile, &f.thoughts, &["push", "--quiet"]);
+        }
+        if state == "text file" || state == "tracked note" {
+            git(&f.profile, &f.thoughts, &["checkout", "--", shown]);
+            assert!(junction.symlink_metadata().unwrap().is_file(), "{state}");
+            std::fs::remove_file(&junction).unwrap();
         }
         make();
         if state == "untracked by hand" {
             let args = ["rm", "--quiet", "--cached", "--", shown];
             git(&f.profile, &f.thoughts, &args);
             f.note(".gitignore", &format!("/{shown}\n"));
+        }
+        let second = f.thoughts.join("repos\\myproj\\shared\\second");
+        if state == "beside a new one" {
+            let line = format!(
+                "mklink /J \"{}\" \"{}\"",
+                second.components().collect::<PathBuf>().display(),
+                behind.display()
+            );
+            type_in(&f, &f.profile, &line);
         }
         // Makes the pull a real rebase, which is what reached the files.
         f.commit_on_remote("theirs.md", "theirs\n");
@@ -710,9 +755,20 @@ fn a_junction_in_the_notes_is_never_committed_and_the_printed_steps_keep_its_fil
             type_in(&f, &f.profile, &printed(&message, "cmd /c rmdir"));
             assert!(junction.symlink_metadata().is_err(), "{state}");
             safe("the printed command");
-            let out = f.sync();
+            let mut out = f.sync();
+            if state == "beside a new one" {
+                let message = stderr(&out);
+                assert!(!out.status.success(), "the new junction was committed");
+                assert_stop_is_clear(&message, "repos/myproj/shared/second");
+                assert!(!message.contains("already tracks"), "{message}");
+                f.note(".gitignore", &format!("{}\n", printed(&message, "/repos")));
+                out = f.sync();
+            }
             assert!(out.status.success(), "{state}: {}", stderr(&out));
-            f.note(".gitignore", &format!("{ignore}\n"));
+            f.note(
+                ".gitignore",
+                &format!("{ignore}\n/repos/myproj/shared/second\n"),
+            );
             make();
         }
         f.commit_on_remote("later.md", "later\n");
@@ -722,7 +778,11 @@ fn a_junction_in_the_notes_is_never_committed_and_the_printed_steps_keep_its_fil
         }
         safe("later syncs");
         assert!(junction.join("only.md").exists(), "{state}");
-        assert!(!tracked(&f, &f.remote).contains("my ext"), "{state}");
+        let names = tracked(&f, &f.remote);
+        assert!(
+            !names.contains("my ext") && !names.contains("second"),
+            "{state}: {names}"
+        );
     }
 }
 

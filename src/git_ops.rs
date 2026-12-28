@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 use std::time::UNIX_EPOCH;
 
 use crate::backends::notes_guard::git;
-use crate::deletions;
+use crate::deletions::{self, Tracked};
 
 const SKIP_WORKTREE: u16 = git2::IndexEntryExtendedFlag::SKIP_WORKTREE.bits();
 
@@ -130,14 +130,18 @@ impl GitRepo {
             .iter()
             .filter(|entry| entry.flags_extended & SKIP_WORKTREE != 0)
             .collect();
-        index
-            .add_all(["*"].iter(), git2::IndexAddOption::DEFAULT, None)
-            .with_context(|| {
+        let added = index.add_all(["*"].iter(), git2::IndexAddOption::DEFAULT, None);
+        if let Err(error) = added {
+            // Without Developer Mode, libgit2 fails on a tracked link that is now a junction.
+            let before = git2::Index::open(index.path().unwrap_or(Path::new("")))?;
+            deletions::refuse_junctions(&self.repo, &before, Tracked::Everything)?;
+            return Err(error).with_context(|| {
                 format!(
                     "Git couldn't read everything in {}, so nothing was committed.",
                     self.path.display()
                 )
-            })?;
+            });
+        }
         // `add_all` takes notes a sparse checkout leaves off the disk for deleted ones.
         for entry in left_out {
             let path = String::from_utf8_lossy(&entry.path).into_owned();
@@ -145,7 +149,7 @@ impl GitRepo {
                 index.add(&entry)?;
             }
         }
-        deletions::refuse_junctions(&self.repo, &index)?;
+        deletions::refuse_junctions(&self.repo, &index, Tracked::Links)?;
         deletions::refuse_unproven(&self.repo, &index, linked)?;
         index.write()?;
         Ok(())
