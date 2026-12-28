@@ -32,8 +32,9 @@ risk, but doesn't remove it:
 - **Removing a worktree with junctions from inside another checkout.** `git add -f` on the folder it leaves
   behind, then `git reset --hard`, can still delete notes. So can moving the worktree or that folder before
   Hyprlayer looks again. An ignore rule in the outer checkout that brings the path back beats the added line.
-  Hyprlayer warns about such a rule, but Git can still delete notes until you act on the warning. Run
-  `hyprlayer thoughts uninit` in the worktree before you remove it.
+  Hyprlayer warns about such a rule, but Git can still delete notes until you act on the warning. It can't
+  see a rule that's only on another branch, so checking that branch out after removing the worktree is a risk
+  too. Run `hyprlayer thoughts uninit` in the worktree before you remove it.
 - **Running `git clean -ffdx`.** It removes `thoughts/`, though not your notes. Run `hyprlayer thoughts init`
   to bring back the links and guards, because syncing stops until then.
 - **Running a Git older than 2.54 yourself.** Its `git worktree remove` can delete the notes.
