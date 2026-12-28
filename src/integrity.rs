@@ -1,5 +1,5 @@
-//! Release-artifact SHA256 verification against GitHub's per-asset `digest`
-//! field (`"sha256:<hex>"`, computed server-side, on the public API).
+//! Release-artifact SHA256 verification against the release's checksum file or,
+//! for older releases, the API's per-asset `digest` field (`"sha256:<hex>"`).
 //!
 //! Two callers: `self_update` verifying a replacement binary, and `agents`
 //! verifying a downloaded release-asset bundle before extracting it.
@@ -100,6 +100,27 @@ pub(crate) fn bytes_match_sha256(bytes: &[u8], expected: &str) -> bool {
     let mut hasher = Sha256::new();
     hasher.update(bytes);
     hex::encode(hasher.finalize()).eq_ignore_ascii_case(expected_hex)
+}
+
+/// Parse `sha256sum` output. `None` when empty or when any line is malformed or
+/// repeats a name: a file that is partly wrong can't be trusted for the rest.
+pub fn parse_checksum_file(body: &str) -> Option<HashMap<String, String>> {
+    let mut out = HashMap::new();
+    for line in body.lines() {
+        let (hex, name) = line.split_once(' ')?;
+        // The second separator is a space for text mode, `*` for binary.
+        let name = name.strip_prefix([' ', '*'])?;
+        if name.is_empty() || parse_sha256_digest(hex) != Some(hex) {
+            return None;
+        }
+        if out
+            .insert(name.to_string(), hex.to_ascii_lowercase())
+            .is_some()
+        {
+            return None;
+        }
+    }
+    (!out.is_empty()).then_some(out)
 }
 
 /// Skips assets without a `digest`, with a non-`sha256:` algorithm, or with

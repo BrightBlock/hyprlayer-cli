@@ -17,6 +17,7 @@ use std::time::Duration;
 use self::manifest::{BundleManifest, MANIFEST_FILE_NAME, ManifestEntry};
 use crate::http;
 use crate::integrity;
+use crate::release::{self, Digests};
 
 pub(crate) const REPO: &str = "BrightBlock/hyprlayer-cli";
 
@@ -42,17 +43,12 @@ const CODEX_HARNESS: &str = "codex";
 const AGENT_STORE_DIR: &str = "agents";
 const ACTIVATION_PREFIX: &str = ".hyprlayer-activation-";
 
-/// A GitHub release response runs a few hundred KB at most. 1 MiB leaves
-/// ample headroom while preventing a hostile or misconfigured source from
-/// buffering an unbounded `String`.
-const MAX_API_RESPONSE_BYTES: u64 = 1024 * 1024;
-
 pub(crate) fn github_api_repo_url() -> String {
-    format!("https://api.github.com/repos/{REPO}")
+    format!("{}/repos/{REPO}", release::api_base())
 }
 
 pub(crate) fn github_release_download_base() -> String {
-    format!("https://github.com/{REPO}/releases/download")
+    format!("{}/{REPO}/releases/download", release::web_base())
 }
 
 /// The bundle version an install should resolve to: the explicit pin when
@@ -236,11 +232,11 @@ impl AgentTool {
         if !quiet {
             println!("Downloading agent files...");
         }
-        let release_body = fetch_bundle_release(version)?;
-        preflight_bundle_pair(&release_body, version)?;
+        let digests = fetch_bundle_digests(version)?;
+        preflight_bundle_pair(&digests, version)?;
 
-        self.fetch_into(&staged, &release_body, pinned_version)?;
-        fetch_codex_companion_into(&codex_staged, &release_body, pinned_version)?;
+        self.fetch_into(&staged, &digests, pinned_version)?;
+        fetch_codex_companion_into(&codex_staged, &digests, pinned_version)?;
 
         let report = install_claude_bundle_set(
             &staged,
@@ -360,26 +356,29 @@ impl AgentTool {
     fn fetch_into(
         &self,
         staged: &Path,
-        release_body: &str,
+        digests: &Digests,
         pinned_version: Option<&str>,
     ) -> Result<()> {
         let version = resolve_assets_version(pinned_version);
         let tag = format!("v{version}");
         let asset = asset_name(self.harness_slug(), version);
-        fetch_harness_asset_from_release(release_body, &tag, &asset, staged)?;
+        fetch_harness_asset_from_release(digests, &tag, &asset, staged)?;
         claude_staged_manifest(staged, pinned_version, version)?;
         Ok(())
     }
 }
 
-/// Fetch one release response for the whole pair. GitHub error bodies are
+/// The release's published digests, for the whole pair. GitHub error bodies are
 /// intentionally not surfaced verbatim: they contain API-shaped JSON and a
 /// documentation URL, neither of which helps someone repair the install.
-fn fetch_bundle_release(version: &str) -> Result<String> {
+fn fetch_bundle_digests(version: &str) -> Result<Digests> {
     let tag = format!("v{version}");
-    let api_url = format!("{}/releases/tags/{tag}", github_api_repo_url());
-    http::get_text_capped(&api_url, Duration::from_secs(15), MAX_API_RESPONSE_BYTES)
-        .map_err(|error| friendly_release_fetch_error(version, error))
+    match release::checksum_file_digests(&tag)? {
+        Some(digests) => Ok(digests),
+        None => {
+            release::api_digests(&tag).map_err(|error| friendly_release_fetch_error(version, error))
+        }
+    }
 }
 
 fn friendly_release_fetch_error(version: &str, error: http::HttpError) -> anyhow::Error {
@@ -407,10 +406,10 @@ fn friendly_release_fetch_error(version: &str, error: http::HttpError) -> anyhow
     }
 }
 
-/// Confirm both named, digested assets exist before the first archive is
+/// Confirm the release lists a digest for both assets before the first archive is
 /// downloaded. This is the fail-fast boundary that prevents a one-sided
 /// release from producing a misleading partial-download success.
-fn preflight_bundle_pair(release_body: &str, version: &str) -> Result<()> {
+fn preflight_bundle_pair(digests: &Digests, version: &str) -> Result<()> {
     let tag = format!("v{version}");
     let required = [
         asset_name(AgentTool::Claude.harness_slug(), version),
@@ -418,26 +417,24 @@ fn preflight_bundle_pair(release_body: &str, version: &str) -> Result<()> {
     ];
 
     for asset in &required {
-        if !release_lists_asset(release_body, asset)? {
+        if !digests.contains_key(asset) {
             anyhow::bail!(
-                "The {tag} release does not include the complete Claude + Codex agent bundle. \
+                "The {tag} release does not list the complete Claude + Codex agent bundle \
+                 with SHA256 digests. \
                  Run 'hyprlayer ai versions' to list installable releases."
             );
         }
-        // Presence alone is insufficient: fail before any download if the
-        // release does not advertise the digest needed to verify this half.
-        asset_digest_from_release(release_body, &tag, asset)?;
     }
     Ok(())
 }
 
 fn fetch_harness_asset_from_release(
-    release_body: &str,
+    digests: &Digests,
     tag: &str,
     asset: &str,
     staged: &Path,
 ) -> Result<usize> {
-    let expected = asset_digest_from_release(release_body, tag, asset)?;
+    let expected = asset_digest_from_release(digests, tag, asset)?;
 
     let tmp = tempfile::tempdir().context("Failed to create a temp dir for the bundle")?;
     let archive_path = tmp.path().join(asset);
@@ -539,27 +536,15 @@ fn codex_skills_dir() -> Result<PathBuf> {
 /// Fetch and validate the Codex half of an already-preflighted release pair.
 fn fetch_codex_companion_into(
     staged: &Path,
-    release_body: &str,
+    digests: &Digests,
     pinned_version: Option<&str>,
 ) -> Result<()> {
     let version = resolve_assets_version(pinned_version);
     let tag = format!("v{version}");
     let asset = asset_name(CODEX_HARNESS, version);
-    fetch_harness_asset_from_release(release_body, &tag, &asset, staged)?;
+    fetch_harness_asset_from_release(digests, &tag, &asset, staged)?;
     codex_staged_manifest(staged, pinned_version, version)?;
     Ok(())
-}
-
-fn release_lists_asset(release_body: &str, asset: &str) -> Result<bool> {
-    let release: serde_json::Value =
-        serde_json::from_str(release_body).context("Failed to parse GitHub release response")?;
-    let assets = release
-        .get("assets")
-        .and_then(serde_json::Value::as_array)
-        .ok_or_else(|| anyhow::anyhow!("GitHub release response has no assets array"))?;
-    Ok(assets
-        .iter()
-        .any(|entry| entry.get("name").and_then(serde_json::Value::as_str) == Some(asset)))
 }
 
 fn sha256_bytes(bytes: &[u8]) -> String {
@@ -672,15 +657,13 @@ fn install_codex_staged(
 /// Pure — no I/O — so a release that advertises an unusable bundle is
 /// directly unit-testable. A release with no digest is a hard error: no
 /// unverified asset is downloaded and no alternate source is attempted.
-fn asset_digest_from_release(release_body: &str, tag: &str, asset: &str) -> Result<String> {
-    integrity::digests_from_release_json(release_body)
-        .remove(asset)
-        .ok_or_else(|| {
-            anyhow::anyhow!(
-                "GitHub release `{tag}` exposes no SHA256 digest for asset `{asset}`. \
-                 Refusing to install an unverified bundle."
-            )
-        })
+fn asset_digest_from_release(digests: &Digests, tag: &str, asset: &str) -> Result<String> {
+    digests.get(asset).cloned().ok_or_else(|| {
+        anyhow::anyhow!(
+            "GitHub release `{tag}` exposes no SHA256 digest for asset `{asset}`. \
+             Refusing to install an unverified bundle."
+        )
+    })
 }
 
 /// Verify a downloaded bundle against `expected` and, only then, extract it
@@ -3955,15 +3938,6 @@ mod tests {
     }
 
     #[test]
-    fn release_asset_presence_requires_the_supported_pair() {
-        let body = release_json_with_all_bundles();
-        assert!(release_lists_asset(&body, "hyprlayer-assets-claude-1.6.0-rc.1.tar.gz").unwrap());
-        assert!(release_lists_asset(&body, "hyprlayer-assets-codex-1.6.0-rc.1.tar.gz").unwrap());
-        assert!(!release_lists_asset(&body, "hyprlayer-assets-unknown-1.6.0-rc.1.tar.gz").unwrap());
-        assert!(release_lists_asset("{}", "anything").is_err());
-    }
-
-    #[test]
     #[cfg(unix)]
     fn store_install_is_idempotent_and_repoints_each_link_on_version_change() {
         let tmp = tempfile::tempdir().unwrap();
@@ -4781,7 +4755,7 @@ mod tests {
 
     #[test]
     fn asset_digest_from_release_picks_this_harness_bundle() {
-        let body = release_json_with_all_bundles();
+        let body = integrity::digests_from_release_json(&release_json_with_all_bundles());
         let digest = asset_digest_from_release(
             &body,
             "v1.6.0-rc.1",
@@ -4795,7 +4769,7 @@ mod tests {
     /// must not substitute files from another source or version.
     #[test]
     fn asset_digest_from_release_missing_asset_is_an_error() {
-        let body = release_json_with_all_bundles();
+        let body = integrity::digests_from_release_json(&release_json_with_all_bundles());
         let err =
             asset_digest_from_release(&body, "v1.6.0-rc.1", "hyprlayer-assets-claude-9.9.9.tar.gz")
                 .unwrap_err();
@@ -4812,15 +4786,17 @@ mod tests {
     #[test]
     fn asset_digest_from_release_undigested_asset_is_an_error() {
         let body = r#"{ "assets": [ { "name": "hyprlayer-assets-claude-1.6.0.tar.gz" } ] }"#;
-        let err = asset_digest_from_release(body, "v1.6.0", "hyprlayer-assets-claude-1.6.0.tar.gz")
-            .unwrap_err();
+        let body = integrity::digests_from_release_json(body);
+        let err =
+            asset_digest_from_release(&body, "v1.6.0", "hyprlayer-assets-claude-1.6.0.tar.gz")
+                .unwrap_err();
         assert!(err.to_string().contains("unverified"), "{err}");
     }
 
     #[test]
     fn asset_digest_from_release_handles_a_404_body() {
         let err = asset_digest_from_release(
-            r#"{"message":"Not Found"}"#,
+            &integrity::digests_from_release_json(r#"{"message":"Not Found"}"#),
             "v9.9.9",
             "hyprlayer-assets-claude-9.9.9.tar.gz",
         )
@@ -6113,7 +6089,8 @@ mod tests {
     #[test]
     fn release_preflight_requires_both_bundles_before_downloading() {
         let complete = release_json_with_all_bundles();
-        preflight_bundle_pair(&complete, "1.6.0-rc.1").unwrap();
+        let digests = integrity::digests_from_release_json;
+        preflight_bundle_pair(&digests(&complete), "1.6.0-rc.1").unwrap();
 
         let mut missing_codex: serde_json::Value = serde_json::from_str(&complete).unwrap();
         missing_codex["assets"]
@@ -6123,7 +6100,7 @@ mod tests {
                 asset["name"].as_str() != Some("hyprlayer-assets-codex-1.6.0-rc.1.tar.gz")
             });
         let missing_codex = serde_json::to_string(&missing_codex).unwrap();
-        let err = preflight_bundle_pair(&missing_codex, "1.6.0-rc.1").unwrap_err();
+        let err = preflight_bundle_pair(&digests(&missing_codex), "1.6.0-rc.1").unwrap_err();
         let text = err.to_string();
         assert!(text.contains("complete Claude + Codex"), "{text}");
         assert!(text.contains("ai versions"), "{text}");
@@ -6146,11 +6123,14 @@ mod tests {
 
     #[test]
     fn other_github_status_errors_show_only_the_useful_message() {
-        let raw = r#"{"message":"API rate limit exceeded","documentation_url":"https://docs.github.com/rest"}"#;
+        let raw = r#"{"message":"Repository access blocked","documentation_url":"https://docs.github.com/rest"}"#;
         let err =
             friendly_release_fetch_error("1.6.2", http::HttpError::Status(403, raw.to_string()));
         let text = err.to_string();
-        assert!(text.contains("HTTP 403: API rate limit exceeded"), "{text}");
+        assert!(
+            text.contains("HTTP 403: Repository access blocked"),
+            "{text}"
+        );
         assert!(!text.contains("documentation_url"), "{text}");
         assert!(!text.contains("docs.github.com"), "{text}");
     }

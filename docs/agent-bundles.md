@@ -8,7 +8,8 @@ From **1.6.0** the bundle is pinned to a release version rather than tracking
 `master`. Hyprlayer provisions the matching Claude/Codex pair automatically;
 `hyprlayer ai reinstall` repairs it on demand. Both assets are downloaded and
 their published SHA256 digests verified before either live integration is
-changed. A release carrying only one half is not installable. Once the
+changed (see [How downloads are verified](#how-downloads-are-verified)). A
+release carrying only one half is not installable. Once the
 installed version and symlinks match the wanted generation, startup performs
 no network I/O at all.
 
@@ -49,9 +50,31 @@ a pin or CLI skew only when relevant; `--json` exposes `assetsVersion`,
 `pinnedVersion` and `binaryVersion` separately. A pin is refused if its bundle
 needs a newer CLI than the one running.
 
-`ai versions` is the only new API call, it runs on demand rather than at
-startup, and its result is cached for an hour — repeated calls do not spend the
-unauthenticated rate-limit budget.
+`ai versions` needs GitHub's API for the full list. It runs on demand rather than
+at startup, and its result is cached for an hour.
+
+## How downloads are verified
+
+From **1.6.6** each release carries `SHA256SUMS`, in `sha256sum` format, covering
+every bundle and binary. Agent installs and `hyprlayer self-update` read it from
+the same fixed download URL as the assets, and install nothing that doesn't
+match. Both bundles must be listed before the first one is downloaded.
+
+None of that uses GitHub's API, which allows 60 calls an hour without signing in,
+shared by everyone on a network. The check for a new version doesn't either: it
+reads where `releases/latest` redirects, and follows a renamed or moved repo as
+long as every hop stays on github.com's release pages.
+
+Releases before 1.6.6 have no such file, so their digests come from the API. Only
+a 404 for the file does that: a malformed file, a missing entry or a wrong
+checksum stops the install. When the limit is used up, the error says so and
+gives the local time it resets, if GitHub sent one.
+
+To check a download by hand (`shasum -a 256` on macOS):
+
+```bash
+sha256sum --check --ignore-missing SHA256SUMS
+```
 
 ## Status without side effects
 

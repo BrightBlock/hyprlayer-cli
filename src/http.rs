@@ -2,12 +2,13 @@
 //! HTTP calls.
 //!
 //! All GitHub-facing network calls route through here rather than shelling
-//! out to `curl` — see `agents.rs` for the release API and asset callers.
+//! out to `curl` — see `release.rs` for the release callers.
 
 use std::io::Read as _;
 use std::path::Path;
 use std::time::Duration;
 
+use chrono::{DateTime, Local, Utc};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 
@@ -15,6 +16,8 @@ use serde::de::DeserializeOwned;
 pub enum HttpError {
     Network(Box<ureq::Error>),
     Status(u16, String),
+    /// GitHub's API limit, with the time it lifts when GitHub gives one.
+    RateLimited(Option<DateTime<Local>>),
     Io(std::io::Error),
     Json(serde_json::Error),
 }
@@ -24,6 +27,16 @@ impl std::fmt::Display for HttpError {
         match self {
             HttpError::Network(e) => write!(f, "network error: {e}"),
             HttpError::Status(code, body) => write!(f, "HTTP {code}: {body}"),
+            HttpError::RateLimited(until) => {
+                f.write_str(
+                    "GitHub is limiting requests from this network. Without signing in it \
+                     allows 60 an hour, shared by everyone here. ",
+                )?;
+                match until {
+                    Some(until) => write!(f, "Try again after {}.", until.format("%H:%M")),
+                    None => f.write_str("Try again later."),
+                }
+            }
             HttpError::Io(e) => write!(f, "io error: {e}"),
             HttpError::Json(e) => write!(f, "json error: {e}"),
         }
@@ -86,22 +99,52 @@ pub fn get_text(url: &str, timeout: Duration) -> Result<String, HttpError> {
 /// by our own infrastructure (e.g. the GitHub releases API), so a hostile or
 /// misconfigured source can't stream gigabytes into a `String`.
 pub fn get_text_capped(url: &str, timeout: Duration, max_bytes: u64) -> Result<String, HttpError> {
-    get_text_capped_with_headers(url, timeout, max_bytes, &[])
+    read_capped(agent(timeout).get(url).call()?, max_bytes)
 }
 
-/// Like `get_text_capped`, but with extra request headers (e.g. GitHub's
-/// `Accept: application/vnd.github.v3+json`).
-pub fn get_text_capped_with_headers(
-    url: &str,
-    timeout: Duration,
-    max_bytes: u64,
-    headers: &[(&str, &str)],
-) -> Result<String, HttpError> {
-    let mut req = agent(timeout).get(url);
-    for (k, v) in headers {
-        req = req.set(k, v);
+/// `get_text_capped` for api.github.com, telling its limit apart from other refusals.
+pub fn get_github_api(url: &str, timeout: Duration, max_bytes: u64) -> Result<String, HttpError> {
+    match agent(timeout).get(url).call() {
+        Err(ureq::Error::Status(code @ (403 | 429), resp)) => Err(github_refusal(code, resp)),
+        other => read_capped(other?, max_bytes),
     }
-    let resp = req.call()?;
+}
+
+fn github_refusal(code: u16, resp: ureq::Response) -> HttpError {
+    let number = |name| resp.header(name).and_then(|v| v.trim().parse::<i64>().ok());
+    let retry_after = number("retry-after");
+    let spent = number("x-ratelimit-remaining") == Some(0);
+    let hourly_reset = number("x-ratelimit-reset");
+    let body = resp.into_string().unwrap_or_default();
+
+    // `remaining: 0` alone proves nothing: the refused call may be the hour's last.
+    let limited =
+        code == 429 || retry_after.is_some() || body.to_lowercase().contains("rate limit");
+    if !limited {
+        return HttpError::Status(code, body);
+    }
+    let now = Utc::now().timestamp();
+    let until = retry_after
+        .map(|seconds| now.saturating_add(seconds))
+        .or(hourly_reset.filter(|_| spent))
+        // GitHub's windows last an hour, so a time beyond a day is a bad header or clock.
+        .filter(|until| (now..now + 24 * 60 * 60).contains(until))
+        .and_then(|until| DateTime::from_timestamp(until, 0))
+        .map(|until| until.with_timezone(&Local));
+    HttpError::RateLimited(until)
+}
+
+/// Where `url` redirects, without going there. `None` when it doesn't.
+pub fn redirect_target(url: &str, timeout: Duration) -> Result<Option<String>, HttpError> {
+    let resp = build_agent(timeout, false).head(url).call()?;
+    let redirected = (300..400).contains(&resp.status());
+    Ok(resp
+        .header("location")
+        .filter(|_| redirected)
+        .map(str::to_string))
+}
+
+fn read_capped(resp: ureq::Response, max_bytes: u64) -> Result<String, HttpError> {
     let mut reader = resp.into_reader().take(max_bytes + 1);
     let mut buf = Vec::new();
     reader.read_to_end(&mut buf)?;
