@@ -1,6 +1,6 @@
 //! Stops a sync before it commits something that would lose notes or the files behind a junction.
 
-use anyhow::{Result, bail};
+use anyhow::{Result, anyhow, bail};
 use git2::{Delta, FileMode, Index, Repository};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ffi::OsString;
@@ -8,8 +8,7 @@ use std::fs::{self, FileType, Metadata};
 use std::io;
 use std::path::{Component, Path, PathBuf};
 
-use crate::backends::common::{is_system_file, junction_target};
-use crate::backends::notes_guard::ignore_line_for;
+use crate::backends::common::{find_junction, is_system_file, junction_target};
 use crate::commands::telemetry::hook::shell_quote;
 
 /// Which index entries to look up on disk.
@@ -65,24 +64,15 @@ pub fn refuse_junctions(repo: &Repository, index: &Index, tracked: Tracked) -> R
                 .as_ref()
                 .is_some_and(|head| head.get_path(&link).is_ok());
         let shown = path.display();
-        let ignore_file = native(&top.join(".gitignore"));
-        let ignore_file = ignore_file.display();
-        let line = ignore_line_for(&link)?;
+        let remove = remove_junction(&path, &target);
         let steps = if tracked {
             format!(
-                "Git already tracks this path, so ignoring it isn't enough. First remove the \
-                 junction in Command Prompt or PowerShell with `cmd /c rmdir \"{shown}\"`, which \
-                 keeps the files in {}. Then sync again. That sync removes for everyone what Git \
-                 tracks at this path, such as a note or someone else's link; Git's history keeps \
-                 it. To have the junction back once that sync has succeeded, first add exactly \
-                 this line to {ignore_file}, then make the junction again: `{line}`",
-                target.display()
+                "Git already tracks this path. {remove} Then sync again. That sync removes for \
+                 everyone what Git tracks at this path, such as a note or someone else's link; \
+                 Git's history keeps it."
             )
         } else {
-            format!(
-                "Move the junction out of the notes folder, or add exactly this line to \
-                 {ignore_file}: `{line}`. Then sync again."
-            )
+            format!("{remove} Then sync again.")
         };
         bail!(
             "{shown} is a junction, so nothing was committed. Don't run `git stash`, `git restore`, \
@@ -91,6 +81,86 @@ pub fn refuse_junctions(repo: &Repository, index: &Index, tracked: Tracked) -> R
         );
     }
     Ok(())
+}
+
+fn remove_junction(path: &Path, target: &Path) -> String {
+    format!(
+        "Take the junction out of the notes folder: run `cmd /c rmdir \"{}\"` in Command Prompt or \
+         PowerShell, which keeps the files in {}. If you still need it, make it again somewhere \
+         outside the notes folder.",
+        path.display(),
+        target.display()
+    )
+}
+
+/// A path a pull would change, and whether it would put a file or link there.
+pub struct Change {
+    pub path: PathBuf,
+    pub writes_file: bool,
+}
+
+/// Git on Windows deletes or overwrites the files behind a junction it pulls over, even an ignored one.
+pub fn refuse_pull_over_junctions(top: &Path, changes: &[Change]) -> Result<()> {
+    let mut plain_folders = HashSet::new();
+    for change in changes {
+        let mut path = native(top);
+        let mut parts = change.path.components().peekable();
+        while let Some(part) = parts.next() {
+            path.push(part);
+            if plain_folders.contains(&path) && parts.peek().is_some() {
+                continue;
+            }
+            let metadata = match fs::symlink_metadata(&path) {
+                Ok(metadata) => metadata,
+                // Git itself refuses a name Windows can't have.
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        io::ErrorKind::NotFound | io::ErrorKind::InvalidFilename
+                    ) =>
+                {
+                    break;
+                }
+                Err(error) => return Err(unreadable(&path, &error)),
+            };
+            if let Some(target) = junction_target(&path).map_err(|e| unreadable(&path, &e))? {
+                return Err(in_the_way(&path, &target));
+            }
+            if !metadata.is_dir() {
+                break;
+            }
+            if parts.peek().is_some() {
+                plain_folders.insert(path.clone());
+            } else if change.writes_file
+                && let Some(inside) = find_junction(&path).map_err(|e| unreadable(&path, &e))?
+            {
+                let target = junction_target(&inside).map_err(|e| unreadable(&inside, &e))?;
+                return Err(in_the_way(&inside, &target.unwrap_or_default()));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn unreadable(path: &Path, error: &io::Error) -> anyhow::Error {
+    anyhow!(
+        "{} can't be read, so nothing was pulled. It is where the pull would write, and it may be \
+         or hold a junction, which Git would use to delete the files behind it. Notes this \
+         computer has committed are kept, but not pushed. The reason: {error}.",
+        path.display()
+    )
+}
+
+fn in_the_way(path: &Path, target: &Path) -> anyhow::Error {
+    anyhow!(
+        "{} is a junction where the pull would write, so nothing was pulled. Its files in {} are \
+         untouched, and notes this computer has committed are kept, but not pushed. Don't run \
+         `git pull`, `git stash`, `git restore`, `git checkout` or `git reset` in the notes \
+         repository before you have fixed this: they can delete those files. {} Then sync again.",
+        path.display(),
+        target.display(),
+        remove_junction(path, target)
+    )
 }
 
 /// Git's paths use `/`, which Windows commands can take for an option.
