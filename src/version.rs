@@ -13,6 +13,10 @@ const CHECK_INTERVAL_SECS: i64 = 24 * 60 * 60;
 const TELEMETRY_FLUSH_INTERVAL_SECS: i64 = 5 * 60;
 const INSTALL_METHOD_ENV: &str = "HYPRLAYER_INSTALL_METHOD";
 const INSTALL_METHOD_MARKER: &str = "hyprlayer.install-method";
+/// Set for the command that runs again after an update, so it can't update again.
+const JUST_UPDATED_ENV: &str = "HYPRLAYER_JUST_UPDATED";
+/// The install marker outlives a self-built binary copied over the installed one.
+const RELEASE_BUILD: bool = option_env!("HYPRLAYER_RELEASE_BUILD").is_some();
 
 fn unix_now() -> i64 {
     telemetry::unix_now() as i64
@@ -205,12 +209,12 @@ enum ReleaseCheckOutcome {
     Throttled,
     /// Network attempt occurred; `last_version_check` must be persisted.
     Checked,
-    /// Auto-update succeeded; binary was replaced. Caller exits after save.
-    AutoUpdated { new_version: String },
+    /// Auto-update succeeded; the binary at `exe` was replaced. Caller runs it after save.
+    AutoUpdated { new_version: String, exe: PathBuf },
 }
 
 /// Run startup checks using the same config path as the selected command.
-/// Exits the process with status 0 if a silent auto-update succeeded.
+/// After a silent auto-update, runs the command with the new binary and exits with its code.
 pub fn run_startup_checks(
     config_path: Option<&std::path::Path>,
     allow_background_flush: bool,
@@ -256,15 +260,10 @@ pub fn run_startup_checks(
 
     let release_outcome = check_release_in(&mut cfg, now);
 
-    // Exit BEFORE agent reinstall / telemetry flush: the executable has
-    // been replaced, but this process is still running the old binary
-    // in memory. Continuing would (a) re-exec the new binary as a child
-    // for telemetry flush — risking schema mismatch — and (b) print
-    // post-update startup chatter after the "please re-run" line.
-    if let ReleaseCheckOutcome::AutoUpdated { new_version } = release_outcome {
+    // Before the telemetry flush, which would start the new binary from this old one.
+    if let ReleaseCheckOutcome::AutoUpdated { new_version, exe } = release_outcome {
         let _ = cfg.save(&config_path);
-        println!("hyprlayer updated to {new_version}, please re-run your command.");
-        std::process::exit(0);
+        run_again(&exe, &new_version);
     }
 
     let release_changed = !matches!(release_outcome, ReleaseCheckOutcome::Throttled);
@@ -273,6 +272,26 @@ pub fn run_startup_checks(
 
     if release_changed || agents_changed || telemetry_changed {
         let _ = cfg.save(&config_path);
+    }
+}
+
+/// Prints only to stderr: the desktop app repeats a command whose stdout asks for a re-run.
+fn run_again(exe: &Path, new_version: &str) -> ! {
+    eprintln!("Updated hyprlayer to {new_version}.");
+    let status = std::process::Command::new(exe)
+        .args(env::args_os().skip(1))
+        .env(JUST_UPDATED_ENV, "1")
+        .status();
+    match status {
+        Ok(status) => std::process::exit(status.code().unwrap_or(1)),
+        Err(e) => {
+            eprintln!(
+                "Your command did not run: hyprlayer {new_version} is installed at `{}` but could not be started ({e}). \
+                 Try the command again. If that fails, reinstall hyprlayer.",
+                exe.display()
+            );
+            std::process::exit(1)
+        }
     }
 }
 
@@ -328,6 +347,9 @@ fn maybe_flush_telemetry_in(
 
 /// Bump `last_version_check` on every network attempt.
 fn check_release_in(cfg: &mut config::HyprlayerConfig, now: i64) -> ReleaseCheckOutcome {
+    if env::var_os(JUST_UPDATED_ENV).is_some() {
+        return ReleaseCheckOutcome::Throttled;
+    }
     let current = env!("CARGO_PKG_VERSION");
     let last_check = cfg.last_version_check.unwrap_or(0);
     if should_skip_due_to_throttle(last_check, now, CHECK_INTERVAL_SECS) {
@@ -338,7 +360,7 @@ fn check_release_in(cfg: &mut config::HyprlayerConfig, now: i64) -> ReleaseCheck
     cfg.last_version_check = Some(now);
 
     let method = InstallMethod::detect();
-    let latest = version_source::latest_available_for(&method);
+    let latest = version_source::latest_available_for(&method).unwrap_or_default();
     if !should_notify(current, latest.as_deref()) {
         return ReleaseCheckOutcome::Checked;
     }
@@ -347,11 +369,14 @@ fn check_release_in(cfg: &mut config::HyprlayerConfig, now: i64) -> ReleaseCheck
         latest: latest.unwrap(),
         install_method: method,
     };
-    if should_auto_update(cfg.auto_update, &method) {
-        match crate::commands::self_update::run_silent(&info) {
-            Ok(()) => {
+    if is_release_build() && should_auto_update(cfg.auto_update, &method) {
+        // Read first: once replaced, Linux reports the old file's path as deleted.
+        let exe = env::current_exe().map_err(anyhow::Error::from);
+        match exe.and_then(|exe| crate::commands::self_update::run_silent(&info).map(|()| exe)) {
+            Ok(exe) => {
                 return ReleaseCheckOutcome::AutoUpdated {
                     new_version: info.latest,
+                    exe,
                 };
             }
             Err(e) => eprintln!("Auto-update failed ({e}); falling back to notification."),
@@ -359,6 +384,12 @@ fn check_release_in(cfg: &mut config::HyprlayerConfig, now: i64) -> ReleaseCheck
     }
     print_update_notification(&info);
     ReleaseCheckOutcome::Checked
+}
+
+/// Tests run debug builds, so only those can claim to be a release at run time.
+fn is_release_build() -> bool {
+    RELEASE_BUILD
+        || (cfg!(debug_assertions) && env::var_os("HYPRLAYER_TEST_RELEASE_BUILD").is_some())
 }
 
 fn should_auto_update(auto_update_flag: bool, method: &InstallMethod) -> bool {

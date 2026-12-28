@@ -147,7 +147,7 @@ impl Cli {
         // `orchestrate check` is designed to run from a `PreToolUse` hook on
         // every `Agent` spawn — a hot path. Startup checks may repair the
         // shared agent links, perform a release probe, and (on the
-        // auto-update branch) print a line to stdout and exit 0. Any of that
+        // auto-update branch) run the command again as a child. Any of that
         // would add latency or corrupt `compile`'s stdout, whose output *is*
         // the plan artifact. Skip them for the whole group.
         self.is_silent_spool_writer()

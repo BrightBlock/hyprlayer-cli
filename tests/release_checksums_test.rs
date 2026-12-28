@@ -254,14 +254,28 @@ fn collect(root: &Path, dir: &Path, files: &mut Vec<(String, Vec<u8>)>) {
     }
 }
 
+const PROXY_VARS: [&str; 4] = ["HTTPS_PROXY", "HTTP_PROXY", "ALL_PROXY", "NO_PROXY"];
+
 struct Run {
     ok: bool,
+    code: Option<i32>,
     stdout: String,
     stderr: String,
 }
 
 /// Runs `exe` against `github` in a throwaway home and records what happened.
 fn run_against(github: &GitHub, case: &str, exe: &Path, home: &Path, args: &[&str]) -> Run {
+    run_with(github, case, exe, home, args, |_| {})
+}
+
+fn run_with(
+    github: &GitHub,
+    case: &str,
+    exe: &Path,
+    home: &Path,
+    args: &[&str],
+    set_up: impl FnOnce(&mut Command),
+) -> Run {
     let config = home.join("config.json");
     if !config.exists() {
         // No startup check of its own, so every request belongs to the command.
@@ -289,6 +303,10 @@ fn run_against(github: &GitHub, case: &str, exe: &Path, home: &Path, args: &[&st
     if args[0] == "ai" {
         cmd.arg("--config-file").arg(&config);
     }
+    for var in PROXY_VARS {
+        cmd.env_remove(var).env_remove(var.to_lowercase());
+    }
+    set_up(&mut cmd);
     let Output {
         status,
         stdout,
@@ -296,6 +314,7 @@ fn run_against(github: &GitHub, case: &str, exe: &Path, home: &Path, args: &[&st
     } = cmd.output().unwrap();
     let run = Run {
         ok: status.success(),
+        code: status.code(),
         stdout: String::from_utf8_lossy(&stdout).into_owned(),
         stderr: String::from_utf8_lossy(&stderr).into_owned(),
     };
@@ -693,6 +712,418 @@ fn self_update_explains_the_limit() {
     assert!(run.stderr.contains("60 an hour"), "{}", run.stderr);
 }
 
+// --- updating at startup ----------------------------------------------------
+
+/// A copy of the CLI in a Windows installer's folder, due to update itself at startup.
+struct Installed {
+    _dir: tempfile::TempDir,
+    home: PathBuf,
+    exe: PathBuf,
+    config: String,
+}
+
+impl Installed {
+    fn new() -> Self {
+        let (dir, home) = isolated_dirs();
+        let bin = home.join(".hyprlayer").join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        let exe = bin.join(format!("hyprlayer{}", std::env::consts::EXE_SUFFIX));
+        std::fs::copy(hyprlayer_bin(), &exe).unwrap();
+        std::fs::write(bin.join("hyprlayer.install-method"), "windows-installer").unwrap();
+        let settings = home.join("my settings");
+        std::fs::create_dir(&settings).unwrap();
+        let config = settings.join("config.json");
+        let contents = serde_json::json!({
+            "version": 4,
+            "autoUpdate": true,
+            "telemetry": {
+                "mode": "off",
+                "installationId": "deadbeef-dead-beef-dead-beefdeadbeef",
+                "deviceSalt": "00000000000000000000000000000000",
+                "apiKeySource": "default",
+                "lastFlush": 0,
+                "lastConfigRefresh": 0,
+                "lastEnrollmentCheck": chrono::Utc::now().timestamp(),
+            }
+        });
+        std::fs::write(&config, contents.to_string()).unwrap();
+        Self {
+            config: config.to_str().unwrap().to_string(),
+            _dir: dir,
+            home,
+            exe,
+        }
+    }
+
+    /// `telemetry hook status`, which provisions no agent files of its own.
+    fn hook_status(&self, github: &GitHub, case: &str, set_up: impl FnOnce(&mut Command)) -> Run {
+        let args = ["telemetry", "hook", "status", "--config-file", &self.config];
+        run_with(github, case, &self.exe, &self.home, &args, set_up)
+    }
+}
+
+/// Release builds ignore this and go by a flag set when they were compiled.
+fn as_released(cmd: &mut Command) {
+    cmd.env("HYPRLAYER_TEST_RELEASE_BUILD", "1");
+}
+
+fn serve_update(binary: &[u8]) -> Option<GitHub> {
+    let name = binary_name()?;
+    let github = GitHub::start();
+    github.latest_is("99.0.0");
+    github.asset("99.0.0", name, reply(200, binary));
+    github.asset("99.0.0", "SHA256SUMS", reply(200, sums([(name, binary)])));
+    Some(github)
+}
+
+const RERUN_LINE: &str = "please re-run your command";
+
+#[cfg(unix)]
+#[test]
+fn a_startup_update_runs_the_command_with_the_new_binary() {
+    let script = b"#!/bin/sh\nprintf '%s|' \"$@\"\necho\npwd -P\ncat\necho warned >&2\nexit 7\n";
+    let Some(github) = serve_update(script) else {
+        return;
+    };
+    let installed = Installed::new();
+    let folder = tempfile::tempdir().unwrap();
+    let input = folder.path().join("input");
+    std::fs::write(&input, "typed input").unwrap();
+
+    let run = installed.hook_status(&github, "startup reruns", |cmd| {
+        as_released(cmd);
+        cmd.current_dir(folder.path())
+            .stdin(std::fs::File::open(&input).unwrap());
+    });
+
+    let args = format!("telemetry|hook|status|--config-file|{}|", installed.config);
+    let cwd = folder.path().canonicalize().unwrap();
+    let expected = format!("{args}\n{}\ntyped input", cwd.display());
+    assert_eq!(run.stdout, expected, "{}", run.stderr);
+    assert!(run.stderr.contains("warned"), "{}", run.stderr);
+    assert_eq!(run.code, Some(7));
+}
+
+#[test]
+fn a_startup_update_prints_only_what_the_command_prints() {
+    let binary = std::fs::read(hyprlayer_bin()).unwrap();
+    let Some(github) = serve_update(&binary) else {
+        return;
+    };
+    let installed = Installed::new();
+    // Copies from before the installer wrote a marker must keep updating.
+    std::fs::remove_file(installed.exe.with_file_name("hyprlayer.install-method")).unwrap();
+    let updated = installed.hook_status(&github, "startup updated", as_released);
+    assert_eq!(github.requests().len(), 3, "{:?}", github.requests());
+    let settled = installed.hook_status(&github, "startup settled", as_released);
+    assert_eq!(github.requests().len(), 3, "{:?}", github.requests());
+
+    assert!(!updated.stdout.is_empty() && !updated.stdout.contains(RERUN_LINE));
+    assert_eq!(updated.stdout, settled.stdout);
+    assert_eq!(updated.code, settled.code);
+}
+
+/// The new binary here still calls itself older than the release, and can't save that it checked.
+#[cfg(unix)]
+#[test]
+fn a_startup_update_never_repeats_itself() {
+    use std::os::unix::fs::PermissionsExt;
+    let binary = std::fs::read(hyprlayer_bin()).unwrap();
+    let Some(github) = serve_update(&binary) else {
+        return;
+    };
+    let installed = Installed::new();
+    let config = Path::new(&installed.config);
+    let lock = |file, folder| {
+        let set = |path: &Path, mode| {
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap()
+        };
+        set(config, file);
+        set(config.parent().unwrap(), folder);
+    };
+    lock(0o444, 0o555);
+    let run = installed.hook_status(&github, "startup no loop", as_released);
+    lock(0o644, 0o755);
+
+    assert!(run.ok && !run.stdout.contains(RERUN_LINE), "{}", run.stdout);
+    assert_eq!(github.requests().len(), 3, "{:?}", github.requests());
+}
+
+#[cfg(unix)]
+#[test]
+fn a_new_binary_that_cannot_start_fails_the_command() {
+    let Some(github) = serve_update(b"#!/no/such/interpreter\n") else {
+        return;
+    };
+    let installed = Installed::new();
+    let run = installed.hook_status(&github, "startup cannot start", as_released);
+    assert!(!run.ok && run.stdout.is_empty(), "{}", run.stdout);
+    assert!(run.stderr.contains("99.0.0"), "{}", run.stderr);
+}
+
+#[test]
+fn a_self_built_binary_in_the_installer_folder_is_not_replaced_at_startup() {
+    let Some(github) = serve_update(NEW_BINARY) else {
+        return;
+    };
+    let installed = Installed::new();
+    let run = installed.hook_status(&github, "startup self built", |cmd| {
+        // Counts only when compiling.
+        cmd.env("HYPRLAYER_RELEASE_BUILD", "1");
+    });
+    assert!(run.ok, "{}", run.stderr);
+    assert_eq!(github.requests(), ["latest"]);
+    assert!(std::fs::read(&installed.exe).unwrap() != NEW_BINARY);
+}
+
+#[test]
+fn an_update_clears_what_earlier_ones_left_behind() {
+    let Some(github) = serve_update(NEW_BINARY) else {
+        return;
+    };
+    let installed = Installed::new();
+    let bin = installed.exe.parent().unwrap().to_path_buf();
+    let temp = installed.home.join("temp");
+    std::fs::create_dir(&temp).unwrap();
+    let (letters, id) = (
+        "abcdefghijklmnopqrstuvwxyzabcdef",
+        "0123456789abcdef".repeat(2),
+    );
+    let write = |folder: &Path, name: String| {
+        let path = folder.join(name);
+        std::fs::write(&path, "x").unwrap();
+        path
+    };
+    let new = write(&bin, format!(".hyprlayer-{id}-new.exe"));
+    let long_ago = std::time::SystemTime::now() - Duration::from_secs(24 * 60 * 60);
+    let file = std::fs::File::options().write(true).open(&new).unwrap();
+    file.set_modified(long_ago).unwrap();
+    drop(file);
+    let ours = [
+        write(&temp, format!(".hyprlayer.{letters}.__relocated__.exe")),
+        write(&temp, format!(".hyprlayer.{letters}.__selfdelete__.exe")),
+        write(&bin, format!(".hyprlayer.{letters}.__selfdelete__.exe")),
+        write(&bin, format!(".hyprlayer-{id}-old.exe")),
+        new,
+    ];
+    let others = [
+        write(&temp, format!(".rustup.{letters}.__relocated__.exe")),
+        write(
+            &temp,
+            format!(".hyprlayer.{}.__relocated__.exe", &letters[1..]),
+        ),
+        write(
+            &temp,
+            format!(".hyprlayer.{}.__relocated__.exe", "1".repeat(32)),
+        ),
+        write(&temp, format!(".hyprlayer.{letters}.__relocated__.exe.txt")),
+        write(&temp, format!(".hyprlayer-{id}-old.exe")),
+        write(&bin, "hyprlayer-old.exe".into()),
+        write(&bin, format!(".hyprlayer-{}-old.exe", "z".repeat(32))),
+        // Fresh, so another update may be about to move it into place.
+        write(&bin, format!(".hyprlayer-{}-new.exe", "f".repeat(32))),
+    ];
+
+    let run = run_with(
+        &github,
+        "update clears leftovers",
+        &installed.exe,
+        &installed.home,
+        &["self-update"],
+        |cmd| {
+            for var in ["TMPDIR", "TMP", "TEMP"] {
+                cmd.env(var, &temp);
+            }
+        },
+    );
+
+    assert!(run.ok, "{}", run.stderr);
+    for path in ours {
+        assert!(!path.exists(), "left {}", path.display());
+    }
+    for path in others {
+        assert!(path.exists(), "removed {}", path.display());
+    }
+}
+
+// --- the swap on Windows ----------------------------------------------------
+
+#[cfg(windows)]
+#[test]
+fn a_binary_held_open_is_left_alone() {
+    use std::os::windows::fs::OpenOptionsExt;
+    let github = serve_update(NEW_BINARY).unwrap();
+    let installed = Installed::new();
+    const FILE_SHARE_READ: u32 = 1;
+    let held = std::fs::File::options()
+        .read(true)
+        .share_mode(FILE_SHARE_READ)
+        .open(&installed.exe)
+        .unwrap();
+    let args = ["self-update"];
+    let run = run_against(
+        &github,
+        "update held open",
+        &installed.exe,
+        &installed.home,
+        &args,
+    );
+    drop(held);
+    assert!(!run.ok, "{}", run.stdout);
+    assert!(std::fs::read(&installed.exe).unwrap() == std::fs::read(hyprlayer_bin()).unwrap());
+    let names = std::fs::read_dir(installed.exe.parent().unwrap()).unwrap();
+    assert_eq!(names.count(), 2, "only the binary and its marker remain");
+}
+
+/// Holding the staged file open fails the second rename, whenever this wins the race to it.
+#[cfg(windows)]
+#[test]
+fn a_failed_swap_puts_the_old_binary_back() {
+    use std::os::windows::fs::OpenOptionsExt;
+    let github = serve_update(&vec![7; 64 * 1024 * 1024]).unwrap();
+    let mut failures = 0;
+    for _ in 0..5 {
+        let installed = Installed::new();
+        let done = AtomicBool::new(false);
+        let args = ["self-update"];
+        let run = std::thread::scope(|scope| {
+            scope.spawn(|| {
+                let mut held = Vec::new();
+                while !done.load(Ordering::SeqCst) {
+                    let names = std::fs::read_dir(installed.exe.parent().unwrap()).unwrap();
+                    for path in names.flatten().map(|entry| entry.path()) {
+                        if held.is_empty() && path.to_string_lossy().ends_with("-new.exe") {
+                            // Shares reading and writing, not deleting or renaming.
+                            held.extend(
+                                std::fs::File::options().read(true).share_mode(3).open(path),
+                            );
+                        }
+                    }
+                }
+            });
+            let run = run_against(
+                &github,
+                "update rolled back",
+                &installed.exe,
+                &installed.home,
+                &args,
+            );
+            done.store(true, Ordering::SeqCst);
+            run
+        });
+        let old = std::fs::read(&installed.exe).unwrap() == std::fs::read(hyprlayer_bin()).unwrap();
+        assert_eq!(old, !run.ok, "{}", run.stderr);
+        failures += u32::from(old);
+    }
+    eprintln!("the swap failed and was undone {failures} times out of 5");
+}
+
+/// A stand-in `scoop.cmd`, the only form Scoop has that Windows can start.
+#[cfg(windows)]
+#[test]
+fn scoop_is_started_for_the_check_and_the_update() {
+    let github = GitHub::start();
+    let installed = Installed::new();
+    let shims = installed.home.join("shims & more");
+    std::fs::create_dir(&shims).unwrap();
+    let script = "@if \"%1\"==\"cat\" (echo { \"version\": \"99.0.0\" }) else (echo ran %*)\r\n";
+    std::fs::write(shims.join("scoop.cmd"), script).unwrap();
+    let scoop = |args: &[&str]| {
+        let run = run_with(
+            &github,
+            "scoop",
+            &installed.exe,
+            &installed.home,
+            args,
+            |cmd| {
+                let old = std::env::var_os("PATH").unwrap_or_default();
+                let path = std::iter::once(shims.clone()).chain(std::env::split_paths(&old));
+                cmd.env("PATH", std::env::join_paths(path).unwrap())
+                    .env("HYPRLAYER_INSTALL_METHOD", "scoop");
+            },
+        );
+        assert!(run.ok, "{}", run.stderr);
+        run.stdout
+    };
+    assert!(scoop(&["self-update", "--check"]).contains("99.0.0"));
+    assert!(scoop(&["self-update"]).contains("ran update hyprlayer"));
+}
+
+// --- proxies ----------------------------------------------------------------
+
+fn check_through(github: &GitHub, case: &str, set_up: impl FnOnce(&mut Command)) -> Run {
+    let (_dir, home) = isolated_dirs();
+    let args = ["self-update", "--check"];
+    run_with(
+        github,
+        case,
+        Path::new(hyprlayer_bin()),
+        &home,
+        &args,
+        |cmd| {
+            cmd.env("HYPRLAYER_INSTALL_METHOD", "windows-installer");
+            set_up(cmd);
+        },
+    )
+}
+
+#[test]
+fn github_is_reached_through_the_proxy_the_environment_names() {
+    for var in ["HTTPS_PROXY", "ALL_PROXY", "https_proxy"] {
+        // Answers 404 to the tunnel, so nothing reaches GitHub.
+        let proxy = GitHub::start();
+        let run = check_through(&proxy, &format!("proxy {var}"), |cmd| {
+            cmd.env_remove("HYPRLAYER_TEST_GITHUB_PORT")
+                .env(var, here(&proxy));
+        });
+        assert!(!run.ok, "{var}: {}", run.stdout);
+        assert_eq!(proxy.requests(), ["github.com:443"], "{var}");
+    }
+}
+
+#[test]
+fn a_socks_proxy_is_used() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let greeting = std::thread::spawn(move || {
+        use std::io::Read;
+        let mut first = [0];
+        listener.accept().unwrap().0.read_exact(&mut first).unwrap();
+        first[0]
+    });
+    let github = GitHub::start();
+    check_through(&github, "proxy socks", |cmd| {
+        cmd.env_remove("HYPRLAYER_TEST_GITHUB_PORT")
+            .env("ALL_PROXY", format!("socks5h://127.0.0.1:{port}"));
+    });
+    // Unblocks the listener when the proxy was ignored.
+    let _ = TcpStream::connect(("127.0.0.1", port)).map(|mut s| s.write_all(b"!"));
+    assert_eq!(greeting.join().unwrap(), 5);
+}
+
+#[test]
+fn no_proxy_and_loopback_go_direct() {
+    let proxy = GitHub::start();
+    for entry in ["github.com", "example.com, .github.com", "*"] {
+        check_through(&proxy, "proxy bypassed", |cmd| {
+            cmd.env_remove("HYPRLAYER_TEST_GITHUB_PORT")
+                .env("HTTPS_PROXY", here(&proxy))
+                .env("NO_PROXY", entry);
+        });
+        assert!(proxy.requests().is_empty(), "{entry}");
+    }
+
+    let github = GitHub::start();
+    github.latest_is("99.0.0");
+    let run = check_through(&github, "proxy loopback", |cmd| {
+        for var in ["HTTPS_PROXY", "HTTP_PROXY", "ALL_PROXY"] {
+            cmd.env(var, here(&proxy));
+        }
+    });
+    assert!(run.ok, "{}", run.stderr);
+    assert!(proxy.requests().is_empty(), "{:?}", proxy.requests());
+}
+
 // --- the check for a new version -------------------------------------------
 
 #[test]
@@ -890,6 +1321,144 @@ fn a_renamed_repo_cannot_lead_off_github() {
     assert!(elsewhere.requests().is_empty(), "went off GitHub");
 }
 
+// --- install.ps1 ------------------------------------------------------------
+
+/// Runs install.ps1 against `github`, or `None` where there is no PowerShell.
+fn install_script(github: &GitHub, case: &str) -> Option<(tempfile::TempDir, Run)> {
+    let shell = std::env::var("HYPRLAYER_TEST_POWERSHELL")
+        .unwrap_or_else(|_| if cfg!(windows) { "powershell" } else { "pwsh" }.into());
+    let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("install.ps1");
+    let script = std::fs::read_to_string(script).unwrap();
+    // What follows changes the real user's PATH, which no temporary home isolates.
+    let (script, _) = script.split_once("$UserPath =").unwrap();
+    let script = script
+        .replace("https://api.github.com", &format!("{}/api", here(github)))
+        .replace("https://github.com", &here(github));
+    let (dir, home) = isolated_dirs();
+    let path = home.join("install.ps1");
+    std::fs::write(&path, script).unwrap();
+    let mut cmd = Command::new(shell);
+    isolate(&mut cmd, &home);
+    for var in PROXY_VARS {
+        cmd.env_remove(var).env_remove(var.to_lowercase());
+    }
+    cmd.args([
+        "-NoProfile",
+        "-NonInteractive",
+        "-ExecutionPolicy",
+        "Bypass",
+    ])
+    .arg("-File")
+    .arg(&path);
+    let Ok(out) = cmd.output() else {
+        eprintln!("skipping: no PowerShell here");
+        return None;
+    };
+    let run = Run {
+        ok: out.status.success(),
+        code: out.status.code(),
+        stdout: String::from_utf8_lossy(&out.stdout).into_owned(),
+        stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
+    };
+    let dir_out = Path::new(env!("CARGO_MANIFEST_DIR")).join("target/e2e/release-checksums");
+    std::fs::create_dir_all(&dir_out).unwrap();
+    let transcript = format!(
+        "$ install.ps1\n{}\n\n-- requests\n{}\n\n-- stdout\n{}\n-- stderr\n{}",
+        out.status,
+        github.requests().join("\n"),
+        run.stdout,
+        run.stderr
+    );
+    std::fs::write(dir_out.join(format!("install-{case}.txt")), transcript).unwrap();
+    Some((dir, run))
+}
+
+const WINDOWS_BINARY: &str = "hyprlayer-x86_64-pc-windows-msvc.exe";
+
+fn windows_release() -> GitHub {
+    let github = GitHub::start();
+    github.latest_is("99.0.0");
+    github.route(format!("/{REPO}/releases/tag/v99.0.0"), reply(200, "page"));
+    github.asset("99.0.0", WINDOWS_BINARY, reply(200, NEW_BINARY));
+    github
+}
+
+#[test]
+fn the_install_script_uses_the_checksum_file_and_not_the_api() {
+    let github = windows_release();
+    let body = format!("{}{}", bundle_sums(), sums([(WINDOWS_BINARY, NEW_BINARY)]));
+    let body = reply(200, body).header("Content-Type", "application/octet-stream");
+    github.asset("99.0.0", "SHA256SUMS", body);
+    let Some((home, run)) = install_script(&github, "checksum-file") else {
+        return;
+    };
+    assert!(run.ok, "{}\n{}", run.stdout, run.stderr);
+    let bin = home.path().join(".hyprlayer").join("bin");
+    assert_eq!(
+        std::fs::read(bin.join("hyprlayer.exe")).unwrap(),
+        NEW_BINARY
+    );
+    let marker = std::fs::read_to_string(bin.join("hyprlayer.install-method")).unwrap();
+    assert_eq!(marker, "windows-installer");
+    let requests = github.requests();
+    assert!(
+        !requests.iter().any(|r| r.starts_with("API")),
+        "{requests:?}"
+    );
+}
+
+#[test]
+fn the_install_script_falls_back_to_the_api_only_on_a_404() {
+    for (status, installs) in [(404, true), (403, false), (500, false)] {
+        let github = windows_release();
+        github.asset("99.0.0", "SHA256SUMS", reply(status, "no"));
+        github.api_release(
+            "99.0.0",
+            reply(200, api_body([(WINDOWS_BINARY, NEW_BINARY)]))
+                .header("Content-Type", "application/json"),
+        );
+        let Some((home, run)) = install_script(&github, &status.to_string()) else {
+            return;
+        };
+        assert_eq!(run.ok, installs, "{status}: {}\n{}", run.stdout, run.stderr);
+        assert_eq!(
+            home.path().join(".hyprlayer").exists(),
+            installs,
+            "{status}"
+        );
+        let asked = github.requests().contains(&"API v99.0.0".to_string());
+        assert_eq!(asked, installs, "{status}");
+    }
+}
+
+#[test]
+fn the_install_script_refuses_what_it_cannot_verify() {
+    let listed = sums([(WINDOWS_BINARY, b"other".as_slice())]);
+    for (case, body) in [
+        ("mismatch", listed.clone()),
+        (
+            "twice",
+            format!("{listed}{}", sums([(WINDOWS_BINARY, NEW_BINARY)])),
+        ),
+        ("not-listed", bundle_sums()),
+        ("html", "<html>".into()),
+        ("empty", String::new()),
+    ] {
+        let github = windows_release();
+        github.asset("99.0.0", "SHA256SUMS", reply(200, body));
+        let Some((home, run)) = install_script(&github, case) else {
+            return;
+        };
+        assert!(!run.ok, "{case}: {}", run.stdout);
+        assert!(!home.path().join(".hyprlayer").exists(), "{case}");
+        let requests = github.requests();
+        assert!(
+            !requests.iter().any(|r| r.starts_with("API")),
+            "{case}: {requests:?}"
+        );
+    }
+}
+
 // --- release.yml -----------------------------------------------------------
 
 /// The shell of the named release.yml step, so the test runs what CI runs.
@@ -906,6 +1475,27 @@ fn release_step(name: &str) -> String {
         .take_while(|line| line.is_empty() || line.starts_with("          "))
         .map(|line| format!("{}\n", line.trim_start_matches("          ")))
         .collect()
+}
+
+/// Without the flag, installed copies would stop updating at startup and say nothing.
+#[test]
+fn every_release_build_is_marked_as_one() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let yml = std::fs::read_to_string(root.join(".github/workflows/release.yml")).unwrap();
+    let steps: Vec<&str> = yml.split("\n      - ").collect();
+    let builds: Vec<_> = steps
+        .iter()
+        .filter(|step| step.contains("build --release"))
+        .collect();
+    assert_eq!(builds.len(), 2, "native and cross");
+    for step in builds {
+        let env = "\n        env:\n          HYPRLAYER_RELEASE_BUILD: \"1\"\n";
+        assert!(step.contains(env), "{step}");
+    }
+    let cross = std::fs::read_to_string(root.join("Cross.toml")).unwrap();
+    let cross: toml::Table = cross.parse().unwrap();
+    let passed = cross["build"]["env"]["passthrough"].as_array().unwrap();
+    assert!(passed.contains(&"HYPRLAYER_RELEASE_BUILD".into()));
 }
 
 #[cfg(unix)]
