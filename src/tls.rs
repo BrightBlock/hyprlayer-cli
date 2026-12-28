@@ -18,7 +18,8 @@ struct Trust {
     unusable_file: Option<String>,
 }
 
-type Loaded = (Vec<CertificateDer<'static>>, Option<String>);
+type Loaded = Result<Vec<CertificateDer<'static>>, String>;
+type Source = Box<dyn FnOnce() -> Loaded + Send>;
 
 /// Loads the certificates at the first handshake, so no other command pays for them.
 pub(crate) struct Connector;
@@ -65,10 +66,10 @@ fn trust() -> &'static Trust {
 
 fn load() -> Trust {
     let (send, loaded) = mpsc::channel();
-    // A thread each, so a store that hangs can't cost the other its certificates.
-    for (is_env, source) in [(true, from_env as fn() -> Loaded), (false, from_system)] {
+    // A thread each, so one that hangs can't cost the others their certificates.
+    for (is_file, source) in sources() {
         let send = send.clone();
-        std::thread::spawn(move || send.send((is_env, source())));
+        std::thread::spawn(move || send.send((is_file, source())));
     }
     drop(send);
 
@@ -77,13 +78,14 @@ fn load() -> Trust {
     };
     let mut unusable_file = cert_file().map(|path| unusable(&path, "reading it took too long"));
     let deadline = Instant::now() + LOAD_LIMIT;
-    while let Ok((is_env, (certs, why))) =
+    while let Ok((is_file, result)) =
         loaded.recv_timeout(deadline.saturating_duration_since(Instant::now()))
     {
-        roots.add_parsable_certificates(certs);
-        if is_env {
-            unusable_file = why;
+        // Only the file's own result says whether it can be used.
+        if is_file {
+            unusable_file = result.as_ref().err().cloned();
         }
+        roots.add_parsable_certificates(result.unwrap_or_default());
     }
 
     let config =
@@ -111,24 +113,23 @@ fn unusable(path: &Path, why: &str) -> String {
     )
 }
 
-fn from_env() -> Loaded {
-    let mut certs = Vec::new();
-    let mut why = None;
+/// Each place to load from, and whether it is `SSL_CERT_FILE`.
+fn sources() -> Vec<(bool, Source)> {
+    // `system_certs`, as `load_native_certs` skips the OS store when `SSL_CERT_FILE` or `_DIR` is set.
+    let mut sources: Vec<(bool, Source)> = vec![(false, Box::new(|| Ok(system_certs())))];
     if let Some(path) = cert_file() {
-        match read_cert_file(&path) {
-            Ok(found) => certs = found,
-            Err(e) => why = Some(unusable(&path, &e)),
-        }
+        let read = move || read_cert_file(&path).map_err(|why| unusable(&path, &why));
+        sources.push((true, Box::new(read)));
     }
-    if let Some(dirs) = std::env::var_os(CERT_DIR) {
-        for dir in std::env::split_paths(&dirs).filter(|dir| !dir.as_os_str().is_empty()) {
-            certs.extend(rustls_native_certs::load_certs_from_paths(None, Some(&dir)).certs);
-        }
+    let dirs = std::env::var_os(CERT_DIR).unwrap_or_default();
+    for dir in std::env::split_paths(&dirs).filter(|dir| !dir.as_os_str().is_empty()) {
+        let read = move || Ok(rustls_native_certs::load_certs_from_paths(None, Some(&dir)).certs);
+        sources.push((false, Box::new(read)));
     }
-    (certs, why)
+    sources
 }
 
-fn read_cert_file(path: &Path) -> Result<Vec<CertificateDer<'static>>, String> {
+fn read_cert_file(path: &Path) -> Loaded {
     // Reading a directory, pipe or device can loop or block forever.
     if !std::fs::metadata(path)
         .map_err(|e| e.to_string())?
@@ -143,11 +144,6 @@ fn read_cert_file(path: &Path) -> Result<Vec<CertificateDer<'static>>, String> {
         return Err("it holds no certificate in PEM format".into());
     }
     Ok(certs)
-}
-
-// `system_certs`, as `load_native_certs` skips the OS store when `SSL_CERT_FILE` or `_DIR` is set.
-fn from_system() -> Loaded {
-    (system_certs(), None)
 }
 
 /// Keychain certificates trusted for TLS; a user's setting overrides an admin's, then Apple's.
