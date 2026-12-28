@@ -9,6 +9,18 @@ pub struct GitRepo {
     path: std::path::PathBuf,
 }
 
+/// What Git calls `text` as it is, and with the line endings it stores on Windows.
+pub fn blob_ids(text: &[u8]) -> Vec<String> {
+    let mut stored = text.to_vec();
+    let mut next = text.iter().skip(1);
+    stored.retain(|&byte| !(next.next() == Some(&b'\n') && byte == b'\r'));
+    [text, &stored]
+        .into_iter()
+        .filter_map(|text| git2::Oid::hash_object(git2::ObjectType::Blob, text).ok())
+        .map(|id| id.to_string())
+        .collect()
+}
+
 impl GitRepo {
     pub fn open(path: &std::path::Path) -> Result<Self> {
         let repo = Repository::open(path)

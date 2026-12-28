@@ -22,6 +22,11 @@ risk, but doesn't remove it:
 - If such a worktree already has junctions, they stay. Hyprlayer adds a line for it to the
   `.git/info/exclude` of each checkout around it, and warns for as long as it's there.
 - `thoughts init` and `thoughts sync` check again, and warn if a branch that holds `thoughts` has appeared.
+- `thoughts uninit` removes only what Hyprlayer made and names anything it keeps. If a junction someone else
+  made is still in `thoughts/`, the `thoughts/.git` guard stays too.
+
+Over ssh, Windows may refuse to follow the links (error 448). `thoughts sync` then keeps the old search copies
+in `thoughts/searchable/`, says so, and still syncs the notes repository.
 
 ## What can still go wrong
 
