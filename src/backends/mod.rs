@@ -6,6 +6,7 @@ use crate::config::{BackendKind, EffectiveConfig};
 pub mod anytype;
 pub mod common;
 pub mod git;
+pub mod notes_guard;
 pub mod notion;
 pub mod obsidian;
 pub mod schema;
