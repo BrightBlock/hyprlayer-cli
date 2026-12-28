@@ -70,6 +70,13 @@ a 404 for the file does that: a malformed file, a missing entry or a wrong
 checksum stops the install. When the limit is used up, the error says so and
 gives the local time it resets, if GitHub sent one.
 
+Behind a proxy that inspects HTTPS, hyprlayer needs your company's certificate.
+From **1.6.6** it trusts the certificates installed on your computer (the macOS
+keychain, the Windows Root store or your Linux distribution's), those in the PEM
+file `SSL_CERT_FILE` names and the directory `SSL_CERT_DIR` names, and its own
+built-in list. Each adds to the others, so a wrong path never takes one away.
+Hostname and expiry are always checked.
+
 To check a download by hand (`shasum -a 256` on macOS):
 
 ```bash
