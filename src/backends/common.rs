@@ -176,7 +176,7 @@ pub fn stored_target(link: &Path) -> Option<PathBuf> {
 }
 
 /// Without the `\\?\` prefix a junction's stored target can carry.
-fn plain_path(path: &Path) -> PathBuf {
+pub fn plain_path(path: &Path) -> PathBuf {
     let plain = path.to_str().and_then(|path| {
         path.strip_prefix(r"\\?\UNC\")
             .map(|share| format!(r"\\{share}"))
@@ -239,7 +239,7 @@ fn link_thoughts_into(root: &Path, code_repo: &Path, dirs: &FilesystemDirs) -> R
     // Read while the old links still lead to the notes that were copied.
     let copied = if moved {
         let notes = search_copies::list_notes(&thoughts_dir).unwrap_or_default();
-        search_copies::ids_of(&thoughts_dir, &notes)
+        search_copies::Sources::of(&thoughts_dir, &notes)
     } else {
         Default::default()
     };
@@ -620,7 +620,7 @@ pub struct Uninstalled {
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum GuardAfter {
     Removed,
-    /// A junction someone else made still needs it.
+    /// A junction someone else made may still need it.
     Kept,
 }
 
@@ -644,8 +644,8 @@ pub fn remove_thoughts(
     notes_guard::forget_searchable(thoughts_dir);
     // The links may be unreadable, and `clear` keeps what it can't recognise.
     let notes = search_copies::list_notes(thoughts_dir).unwrap_or_default();
-    let ids = search_copies::ids_of(thoughts_dir, &notes);
-    result.kept = search_copies::clear(&searchable, &ids, roots);
+    let sources = search_copies::Sources::of(thoughts_dir, &notes);
+    result.kept = search_copies::clear(&searchable, &sources, roots);
 
     for link in links_from_init(thoughts_dir, roots, user)? {
         remove_link_if_present(&link)?;
@@ -658,9 +658,7 @@ pub fn remove_thoughts(
     }
     let git_dir = thoughts_dir.join(".git");
     if notes_guard::is_finished_guard(thoughts_dir) {
-        let needed = fs::read_dir(thoughts_dir)?
-            .flatten()
-            .any(|entry| is_junction(&entry.path()));
+        let needed = may_hold_junction(thoughts_dir);
         if !needed {
             fs::remove_dir_all(&git_dir)?;
         }
@@ -717,6 +715,20 @@ fn remove_system_files(dir: &Path, with_subfolders: bool) {
         }
         let _ = fs::remove_dir(dir);
     }
+}
+
+/// Looks through every folder without following links; one that can't be read may hold anything.
+fn may_hold_junction(dir: &Path) -> bool {
+    let Ok(mut entries) = fs::read_dir(dir) else {
+        return true;
+    };
+    entries.any(|entry| {
+        let Ok((path, kind)) = entry.and_then(|entry| Ok((entry.path(), entry.file_type()?)))
+        else {
+            return true;
+        };
+        is_junction(&path) || (kind.is_dir() && may_hold_junction(&path))
+    })
 }
 
 /// The links in `thoughts/` that lead where `init` points them.

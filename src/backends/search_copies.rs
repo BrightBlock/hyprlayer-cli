@@ -4,9 +4,9 @@ use anyhow::{Context, Result};
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io;
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 
-use super::common::{NotesRoot, is_system_file};
+use super::common::{NotesRoot, is_system_file, plain_path, stored_target};
 use super::notes_guard::git;
 use crate::git_ops::blob_ids;
 
@@ -55,15 +55,46 @@ fn collect_notes(
     Ok(())
 }
 
-pub fn ids_of(thoughts_dir: &Path, notes: &[PathBuf]) -> HashSet<FileId> {
-    notes
-        .iter()
-        .filter_map(|note| file_id(&thoughts_dir.join(note)).ok())
-        .collect()
+/// What the copies were made from, read while the links in `thoughts/` still lead there.
+#[derive(Default)]
+pub struct Sources {
+    ids: HashSet<FileId>,
+    /// Each link's name and target.
+    links: Vec<(PathBuf, PathBuf)>,
+}
+
+impl Sources {
+    pub fn of(thoughts_dir: &Path, notes: &[PathBuf]) -> Self {
+        let ids = notes
+            .iter()
+            .filter_map(|note| file_id(&thoughts_dir.join(note)).ok())
+            .collect();
+        let links = fs::read_dir(thoughts_dir)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .filter_map(|entry| Some((entry.file_name().into(), stored_target(&entry.path())?)))
+            .collect();
+        Self { ids, links }
+    }
+
+    /// `shared/x` stands for `repos/<project>/shared/x`, whichever project `shared` leads to.
+    fn note_for(&self, copy: &Path, root: &Path) -> Option<PathBuf> {
+        self.links.iter().find_map(|(name, target)| {
+            let rest = copy.strip_prefix(name).ok()?;
+            Some(path_inside(target, root)?.join(rest))
+        })
+    }
+}
+
+fn path_inside(path: &Path, root: &Path) -> Option<PathBuf> {
+    let strip = |path: &Path, root: &Path| path.strip_prefix(root).ok().map(Path::to_path_buf);
+    strip(&plain_path(path), &plain_path(root))
+        .or_else(|| strip(&fs::canonicalize(path).ok()?, &fs::canonicalize(root).ok()?))
 }
 
 /// Removes the copies in `searchable`, never through a link, and returns whatever had to stay.
-pub fn clear(searchable: &Path, notes: &HashSet<FileId>, roots: &[NotesRoot]) -> Vec<PathBuf> {
+pub fn clear(searchable: &Path, sources: &Sources, roots: &[NotesRoot]) -> Vec<PathBuf> {
     if !fs::symlink_metadata(searchable).is_ok_and(|metadata| metadata.is_dir()) {
         return Vec::new();
     }
@@ -77,7 +108,7 @@ pub fn clear(searchable: &Path, notes: &HashSet<FileId>, roots: &[NotesRoot]) ->
     });
     kept.extend(hidden);
 
-    remove_where(&mut files, |file| is_one_of(file, notes));
+    remove_where(&mut files, |file| is_one_of(file, &sources.ids));
     for root in roots {
         if !files.is_empty() {
             let ids = ids_under(root);
@@ -85,7 +116,7 @@ pub fn clear(searchable: &Path, notes: &HashSet<FileId>, roots: &[NotesRoot]) ->
         }
         // An editor or `git pull` that replaces a note leaves the copy alone with the old text.
         if !files.is_empty() {
-            let recorded = recorded_in_history(root, searchable, &files);
+            let recorded = recorded_in_history(root, sources, searchable, &files);
             remove_where(&mut files, |file| recorded.contains(file));
         }
     }
@@ -139,18 +170,27 @@ fn ids_under(root: &NotesRoot) -> HashSet<FileId> {
 }
 
 /// The files whose exact text the notes repository once held for the same note.
-fn recorded_in_history(root: &NotesRoot, searchable: &Path, files: &[PathBuf]) -> HashSet<PathBuf> {
-    let mut by_blob: HashMap<String, Vec<(&Path, &PathBuf)>> = HashMap::new();
+fn recorded_in_history(
+    root: &NotesRoot,
+    sources: &Sources,
+    searchable: &Path,
+    files: &[PathBuf],
+) -> HashSet<PathBuf> {
+    let mut by_blob: HashMap<String, Vec<(PathBuf, &PathBuf)>> = HashMap::new();
     for file in files {
-        let Ok(copy) = file.strip_prefix(searchable) else {
+        let copy = file.strip_prefix(searchable).ok();
+        let Some(note) = copy.and_then(|copy| sources.note_for(copy, &root.path)) else {
             continue;
         };
         for id in fs::read(file)
             .map(|text| blob_ids(&text))
             .unwrap_or_default()
         {
-            by_blob.entry(id).or_default().push((copy, file));
+            by_blob.entry(id).or_default().push((note.clone(), file));
         }
+    }
+    if by_blob.is_empty() {
+        return HashSet::new();
     }
     // The reflog still has what a rebase dropped from the branch.
     let log = git(&root.path)
@@ -168,27 +208,14 @@ fn recorded_in_history(root: &NotesRoot, searchable: &Path, files: &[PathBuf]) -
             continue;
         };
         for id in change.split(' ').skip(2).take(2) {
-            for (copy, file) in by_blob.get(id).into_iter().flatten() {
-                if is_copy_of(copy, Path::new(note), root) {
+            for (expected, file) in by_blob.get(id).into_iter().flatten() {
+                if expected == Path::new(note) {
                     found.insert((*file).clone());
                 }
             }
         }
     }
     found
-}
-
-/// `global/x` stands for `<global_dir>/x`, and `shared/x` for `<repos_dir>/<any project>/shared/x`.
-fn is_copy_of(copy: &Path, note: &Path, root: &NotesRoot) -> bool {
-    if let Ok(copy) = copy.strip_prefix("global") {
-        return note
-            .strip_prefix(&root.global_dir)
-            .is_ok_and(|note| note == copy);
-    }
-    note.strip_prefix(&root.repos_dir).is_ok_and(|note| {
-        let mut parts = note.components();
-        matches!(parts.next(), Some(Component::Normal(_))) && parts.as_path() == copy
-    })
 }
 
 #[cfg(unix)]

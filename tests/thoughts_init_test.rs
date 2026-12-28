@@ -918,3 +918,82 @@ fn files_the_system_dropped_in_keep_the_folder_only_beside_a_persons_file() {
         }
     }
 }
+
+#[cfg(unix)]
+#[test]
+fn uninit_keeps_the_guard_while_a_folder_that_stays_cannot_be_checked() {
+    use std::os::unix::fs::PermissionsExt;
+    let f = fixture();
+    f.init_ok("code", &[]);
+    add_guard(&f);
+    let closed = f.thoughts("docs").join("closed");
+    std::fs::create_dir_all(&closed).unwrap();
+    let chmod = |mode| std::fs::set_permissions(&closed, PermissionsExt::from_mode(mode)).unwrap();
+
+    chmod(0o000);
+    let readable = std::fs::read_dir(&closed).is_ok();
+    let out = run_thoughts(&f, &f.code, &["uninit"]);
+    chmod(0o755);
+    if readable {
+        return; // Root reads everything.
+    }
+
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert!(f.thoughts(".git").join("index.lock").exists());
+    assert_absent(&f.thoughts("shared"));
+
+    let out = run_thoughts(&f, &f.code, &["uninit"]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert_absent(&f.thoughts(".git"));
+}
+
+#[cfg(windows)]
+#[test]
+fn uninit_keeps_the_guard_while_a_junction_is_deeper_down() {
+    let f = fixture();
+    f.init_ok("code", &[]);
+    add_guard(&f);
+    let own = f.profile.join("own");
+    write(&own.join("mine.md"), "mine\n");
+    let link = f.thoughts("docs").join("notes");
+    std::fs::create_dir_all(f.thoughts("docs")).unwrap();
+    let made = Command::new("cmd")
+        .args(["/C", "mklink", "/J"])
+        .args([&link, &own])
+        .output()
+        .unwrap();
+    assert!(made.status.success(), "{}", stderr(&made));
+
+    let out = run_thoughts(&f, &f.code, &["uninit"]);
+
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert!(f.thoughts(".git").join("index.lock").exists());
+    assert_eq!(read(&link.join("mine.md")), "mine\n");
+}
+
+#[test]
+fn a_file_that_matches_another_projects_old_note_is_the_persons() {
+    let f = fixture();
+    f.init_ok("one", &[]);
+    let other = f.project("two").join("shared").join("todo.md");
+    write(&other, "todo\n");
+    let note = f.project("one").join("shared").join("plan.md");
+    write(&note, "plan\n");
+    sync_ok(&f);
+
+    let shared = f.thoughts("searchable").join("shared");
+    let own = shared.join("todo.md");
+    write(&own, "todo\n");
+    sync_ok(&f);
+    assert_eq!(read(&own), "todo\n");
+
+    // A copy that lost its note is still known by the project it came from.
+    save_as_new_file(&note, "newer\n");
+    f.init_ok("three", &["--force"]);
+    assert_absent(&shared.join("plan.md"));
+    assert_eq!(read(&own), "todo\n");
+
+    let out = run_thoughts(&f, &f.code, &["uninit"]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert_eq!(read(&own), "todo\n");
+}

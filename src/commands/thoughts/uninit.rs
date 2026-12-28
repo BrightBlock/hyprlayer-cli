@@ -59,7 +59,7 @@ pub fn uninit(args: UninitArgs) -> Result<()> {
                 "Left `/thoughts/` in this repository's info/exclude, because another worktree may need it."
             ),
             Some(GuardAfter::Kept) => println!(
-                "Kept `thoughts/.git`, because it stops Git from deleting files through a junction in `thoughts/`."
+                "Kept `thoughts/.git`, because `thoughts/` may still hold a junction, and Git could delete files through it."
             ),
             None => {}
         }

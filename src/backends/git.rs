@@ -220,9 +220,9 @@ fn refresh_search_copies(ctx: &BackendContext) -> Result<Option<String>> {
     if fs::symlink_metadata(&search_dir).is_ok_and(|metadata| metadata.is_symlink()) {
         common::remove_link_if_present(&search_dir)?;
     }
-    let ids = search_copies::ids_of(&thoughts_dir, &notes);
+    let sources = search_copies::Sources::of(&thoughts_dir, &notes);
     let roots: Vec<_> = NotesRoot::of(&ctx.effective.backend).into_iter().collect();
-    let kept = search_copies::clear(&search_dir, &ids, &roots);
+    let kept = search_copies::clear(&search_dir, &sources, &roots);
 
     fs::create_dir_all(&search_dir)?;
     if notes_guard::is_guard(&thoughts_dir) {
