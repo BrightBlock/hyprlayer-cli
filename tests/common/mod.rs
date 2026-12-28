@@ -145,6 +145,8 @@ pub fn isolate<'a>(cmd: &'a mut Command, home: &Path) -> &'a mut Command {
     cmd.env("GIT_CONFIG_GLOBAL", home.join(".gitconfig"))
         .env("CLAUDE_CONFIG_DIR", home.join(".claude"))
         .env("CODEX_HOME", home.join(".codex"))
+        // The desktop app sets it, also for tests started from there.
+        .env_remove("HYPRLAYER_SKIP_AGENT_CHECK")
 }
 
 fn run_inner(xdg: &Path, cwd: Option<&Path>, args: &[&str]) -> std::process::Output {
@@ -160,6 +162,55 @@ fn run_inner(xdg: &Path, cwd: Option<&Path>, args: &[&str]) -> std::process::Out
         .env_remove("HYPRLAYER_TELEMETRY_KEY")
         .env_remove("HYPRLAYER_ORG_ID");
     cmd.output().expect("hyprlayer binary should be runnable")
+}
+
+/// Serves a version as a release on the returned `HYPRLAYER_TEST_GITHUB_PORT`.
+pub fn publish(version: &str, generation: &Path) -> u16 {
+    use sha2::{Digest, Sha256};
+    use std::io::{BufRead, BufReader, Write};
+    let mut sums = String::new();
+    let mut files = std::collections::HashMap::new();
+    for harness in ["claude", "codex"] {
+        let gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+        let mut tar = tar::Builder::new(gz);
+        for entry in std::fs::read_dir(generation.join(harness)).unwrap() {
+            let entry = entry.unwrap();
+            if entry.path().is_dir() {
+                tar.append_dir_all(entry.file_name(), entry.path()).unwrap();
+            } else {
+                tar.append_path_with_name(entry.path(), entry.file_name())
+                    .unwrap();
+            }
+        }
+        let bytes = tar.into_inner().unwrap().finish().unwrap();
+        let name = format!("hyprlayer-assets-{harness}-{version}.tar.gz");
+        sums += &format!("{}  {name}\n", hex::encode(Sha256::digest(&bytes)));
+        files.insert(name, bytes);
+    }
+    files.insert("SHA256SUMS".to_string(), sums.into_bytes());
+
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    std::thread::spawn(move || {
+        for mut stream in listener.incoming().flatten() {
+            let mut lines = BufReader::new(stream.try_clone().unwrap()).lines();
+            let request = lines.next().unwrap().unwrap();
+            for line in lines {
+                if line.unwrap().is_empty() {
+                    break;
+                }
+            }
+            let name = request.split([' ', '/']).find(|w| files.contains_key(*w));
+            let (code, body) = name.map_or((404, &[][..]), |name| (200, &files[name][..]));
+            let head = format!(
+                "HTTP/1.1 {code} X\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            );
+            let _ = stream.write_all(head.as_bytes());
+            let _ = stream.write_all(body);
+        }
+    });
+    port
 }
 
 pub fn sha256(bytes: &[u8]) -> String {

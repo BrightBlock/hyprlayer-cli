@@ -394,6 +394,16 @@ fn search_copies_go_when_the_project_changes_and_stay_when_it_does_not() {
     assert!(!warned(&out), "warned with nothing left behind");
     assert_notes(&notes);
 
+    // A person's file can have another name too.
+    let own = f.profile.join("own.md");
+    write(&own, "mine\n");
+    let linked = f.thoughts("searchable").join("shared").join("own.md");
+    std::fs::create_dir_all(linked.parent().unwrap()).unwrap();
+    std::fs::hard_link(&own, &linked).unwrap();
+    f.init_ok("one", &["--force"]);
+    assert_eq!(read(&linked), "mine\n");
+    f.init_ok("two", &["--force"]);
+
     // The only copy of its content, so it has to stay.
     write(&copy, "only copy\n");
     let out = f.init("one", &["--force"]);
@@ -510,10 +520,10 @@ fn sync_keeps_a_guarded_searchable_open_to_ripgrep_and_the_persons_own_ignore_fi
     assert!(copy.exists());
 
     write(&ignore, "drafts/\n");
-    write(&f.thoughts("searchable").join("stale.md"), "stale\n");
+    std::fs::remove_file(f.project("code").join("shared").join("plan.md")).unwrap();
     assert!(run_thoughts(&f, &f.code, &["sync"]).status.success());
     assert_eq!(read(&ignore), "drafts/\n");
-    assert!(copy.exists() && !f.thoughts("searchable").join("stale.md").exists());
+    assert!(!copy.exists(), "a deleted note is still searchable");
 }
 
 #[cfg(not(windows))]
@@ -581,5 +591,539 @@ fn a_linked_searchable_is_unlinked_and_its_target_is_never_opened() {
         assert!(run_thoughts(&f, &f.code, &["uninit"]).status.success());
         assert_untouched("uninit");
         assert!(!f.code.join("thoughts").exists());
+    }
+}
+
+fn stdout(out: &Output) -> String {
+    String::from_utf8_lossy(&out.stdout).into_owned()
+}
+
+fn sync_ok(f: &Fixture) -> Output {
+    let out = run_thoughts(f, &f.code, &["sync"]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    out
+}
+
+fn assert_absent(path: &Path) {
+    assert!(path.symlink_metadata().is_err(), "{}", path.display());
+}
+
+/// Saves the way many editors do, which leaves any hard link holding the old text.
+fn save_as_new_file(path: &Path, body: &str) {
+    let new = path.with_extension("new");
+    write(&new, body);
+    std::fs::rename(new, path).unwrap();
+}
+
+#[test]
+fn uninit_in_a_repo_that_was_never_mapped_keeps_the_persons_files() {
+    for with_repo in [false, true] {
+        let f = fixture();
+        let own = [f.thoughts("ideas.md"), f.thoughts("deep").join("more.md")];
+        for file in &own {
+            write(file, "mine\n");
+        }
+        if with_repo {
+            git(&f.profile, &f.code.join("thoughts"), &["init", "--quiet"]);
+        }
+
+        let out = run_thoughts(&f, &f.code, &["uninit"]);
+
+        assert!(out.status.success(), "{}", stderr(&out));
+        for file in &own {
+            assert!(file.exists(), "{} was deleted", file.display());
+        }
+        assert_eq!(f.thoughts(".git").exists(), with_repo);
+        for name in ["ideas.md", "deep"] {
+            assert!(stdout(&out).contains(name), "{}", stdout(&out));
+        }
+    }
+}
+
+#[test]
+fn uninit_removes_what_hyprlayer_made_and_keeps_the_rest() {
+    for guarded in [false, true] {
+        let f = fixture();
+        f.init_ok("code", &[]);
+        let notes = write_notes(&f, "code", "sam");
+        if guarded {
+            add_guard(&f);
+        }
+        sync_ok(&f);
+        save_as_new_file(&notes[1].0, "newer\n");
+        let searchable = f.thoughts("searchable");
+        let own = [
+            f.thoughts("ideas.md"),
+            searchable.join("mine.md"),
+            searchable.join("shared").join("mine.md"),
+        ];
+        for file in &own {
+            write(file, "mine\n");
+        }
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&f.profile, f.thoughts("docs")).unwrap();
+
+        let out = run_thoughts(&f, &f.code, &["uninit"]);
+
+        assert!(out.status.success(), "{}", stderr(&out));
+        for file in &own {
+            assert!(file.exists(), "{} was deleted", file.display());
+            let name = file.strip_prefix(&f.code).unwrap().display().to_string();
+            assert!(stdout(&out).contains(&name), "{name}: {}", stdout(&out));
+        }
+        #[cfg(unix)]
+        assert!(f.thoughts("docs").is_symlink(), "a person's link went");
+        for name in ["sam", "shared", "global", ".git"] {
+            assert_absent(&f.thoughts(name));
+        }
+        for gone in ["sam", ".ignore"] {
+            assert_absent(&searchable.join(gone));
+        }
+        assert_absent(&searchable.join("shared").join("plan.md"));
+        assert_eq!(f.mapping(), serde_json::Value::Null);
+        assert_eq!(read(&notes[0].0), notes[0].1);
+        assert_eq!(read(&notes[1].0), "newer\n");
+    }
+}
+
+#[test]
+fn sync_keeps_a_persons_files_in_searchable_and_drops_its_own_old_copies() {
+    let f = fixture();
+    f.init_ok("code", &[]);
+    let shared = f.project("code").join("shared");
+    for name in ["gone.md", "saved.md", "moved.md"] {
+        write(&shared.join(name), &format!("{name} one\n"));
+    }
+    sync_ok(&f);
+    let copies = f.thoughts("searchable").join("shared");
+    assert_eq!(read(&copies.join("saved.md")), "saved.md one\n");
+
+    let outside = f.profile.join("outside.md");
+    write(&outside, "linked\n");
+    std::fs::hard_link(&outside, copies.join("linked.md")).unwrap();
+    write(&f.thoughts("searchable").join("mine.md"), "mine\n");
+    write(&copies.join("mine.md"), "mine\n");
+
+    std::fs::remove_file(shared.join("gone.md")).unwrap();
+    save_as_new_file(&shared.join("saved.md"), "saved.md two\n");
+    std::fs::rename(shared.join("moved.md"), shared.join("here.md")).unwrap();
+    sync_ok(&f);
+
+    assert_eq!(read(&f.thoughts("searchable").join("mine.md")), "mine\n");
+    assert_eq!(read(&copies.join("mine.md")), "mine\n");
+    assert_eq!(read(&copies.join("linked.md")), "linked\n");
+    assert_eq!(read(&copies.join("saved.md")), "saved.md two\n");
+    assert_eq!(read(&copies.join("here.md")), "moved.md one\n");
+    assert_absent(&copies.join("gone.md"));
+    assert_absent(&copies.join("moved.md"));
+
+    // A note can't take the place of a person's file.
+    write(&shared.join("mine.md"), "note\n");
+    let out = sync_ok(&f);
+    assert_eq!(read(&copies.join("mine.md")), "mine\n");
+    assert!(stderr(&out).contains("mine.md"), "{}", stderr(&out));
+
+    // Nor can it be copied through a person's link.
+    #[cfg(unix)]
+    {
+        let own = f.profile.join("own");
+        std::fs::create_dir(&own).unwrap();
+        write(&shared.join("team").join("n.md"), "team\n");
+        std::os::unix::fs::symlink(&own, copies.join("team")).unwrap();
+        sync_ok(&f);
+        assert!(copies.join("team").is_symlink());
+        assert_eq!(std::fs::read_dir(&own).unwrap().count(), 0);
+    }
+}
+
+#[test]
+fn sync_keeps_the_search_copies_when_the_notes_cannot_be_read() {
+    let f = fixture();
+    f.init_ok("code", &[]);
+    write_notes(&f, "code", "sam");
+    sync_ok(&f);
+    let copy = f.thoughts("searchable").join("shared").join("plan.md");
+
+    std::fs::rename(f.project("code"), f.profile.join("aside")).unwrap();
+    let out = run_thoughts(&f, &f.code, &["sync"]);
+    assert!(!out.status.success(), "the missing notes were committed");
+    assert_eq!(read(&copy), "code shared\n");
+    std::fs::rename(f.profile.join("aside"), f.project("code")).unwrap();
+
+    // A link that goes in circles fails like Windows does over ssh: it is there, but can't be followed.
+    #[cfg(unix)]
+    {
+        unlink(&f.thoughts("shared"));
+        std::os::unix::fs::symlink("shared", f.thoughts("shared")).unwrap();
+        let out = sync_ok(&f);
+        assert_eq!(read(&copy), "code shared\n");
+        assert!(stderr(&out).contains("Couldn't read"), "{}", stderr(&out));
+        assert!(!stderr(&out).contains("thoughts init"), "{}", stderr(&out));
+    }
+}
+
+/// Going on would commit the notes in that folder as deleted.
+#[cfg(unix)]
+#[test]
+fn sync_stops_before_committing_when_a_notes_folder_cannot_be_read() {
+    use std::os::unix::fs::PermissionsExt;
+    let f = fixture();
+    f.init_ok("code", &[]);
+    write_notes(&f, "code", "sam");
+    sync_ok(&f);
+    let shared = f.project("code").join("shared");
+    let chmod = |mode| std::fs::set_permissions(&shared, PermissionsExt::from_mode(mode)).unwrap();
+
+    chmod(0o000);
+    let readable = std::fs::read_dir(&shared).is_ok();
+    let out = run_thoughts(&f, &f.code, &["sync"]);
+    chmod(0o755);
+    if readable {
+        return; // Root reads everything.
+    }
+
+    assert!(!out.status.success(), "sync went on");
+    let copy = f.thoughts("searchable").join("shared").join("plan.md");
+    assert_eq!(read(&copy), "code shared\n");
+    let head = ["cat-file", "-e", "HEAD:repos/code/shared/plan.md"];
+    git(&f.profile, &f.profile.join("thoughts"), &head);
+}
+
+#[cfg(unix)]
+#[test]
+fn nothing_is_cleared_through_a_linked_thoughts_folder() {
+    let f = fixture();
+    f.init_ok("code", &[]);
+    write_notes(&f, "code", "sam");
+    sync_ok(&f);
+    let elsewhere = f.profile.join("elsewhere");
+    std::fs::rename(f.code.join("thoughts"), &elsewhere).unwrap();
+    std::os::unix::fs::symlink(&elsewhere, f.code.join("thoughts")).unwrap();
+    let copy = elsewhere.join("searchable").join("shared").join("plan.md");
+    // Without its note in place, a copy that was cleared can't come back.
+    std::fs::remove_file(f.project("code").join("shared").join("plan.md")).unwrap();
+
+    let out = sync_ok(&f);
+    assert!(copy.exists(), "sync cleared through the link");
+    assert!(
+        stderr(&out).contains("itself is a link"),
+        "{}",
+        stderr(&out)
+    );
+
+    let out = run_thoughts(&f, &f.code, &["uninit"]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert!(copy.exists(), "uninit cleared through the link");
+    assert!(elsewhere.join("shared").is_symlink());
+    assert!(f.code.join("thoughts").is_symlink());
+    assert!(stdout(&out).contains("thoughts"), "{}", stdout(&out));
+}
+
+#[test]
+fn a_renamed_repo_is_mapped_again_even_when_its_links_already_work() {
+    let mut f = fixture();
+    f.init_ok("before", &[]);
+    let renamed = f.profile.join("after");
+    std::fs::rename(&f.code, &renamed).unwrap();
+    f.code = renamed;
+
+    f.init_ok("after", &[]);
+
+    f.assert_linked_to("before");
+    let config: serde_json::Value = serde_json::from_str(&read(&f.config)).unwrap();
+    let mapped = config["thoughts"]["repoMappings"]
+        .as_object()
+        .unwrap()
+        .iter()
+        .find(|(path, _)| Path::new(path).file_name() == f.code.file_name());
+    assert_eq!(mapped.expect("still unmapped").1, "before");
+}
+
+#[cfg(unix)]
+#[test]
+fn a_finished_link_left_under_its_temporary_name_does_not_block_a_retry() {
+    let f = fixture();
+    f.init_ok("code", &[]);
+    unlink(&f.thoughts("sam"));
+    let left = f.thoughts(".hyprlayer-new-sam");
+    std::os::unix::fs::symlink(f.project("code").join("sam"), &left).unwrap();
+
+    f.init_ok("code", &[]);
+
+    f.assert_linked_to("code");
+    assert_absent(&left);
+    assert!(f.project("code").join("sam").is_dir());
+}
+
+/// The longest folder name that is allowed leaves no room for the link's temporary one.
+#[cfg(unix)]
+#[test]
+fn a_refused_init_removes_the_folder_it_made_and_no_other() {
+    let f = fixture();
+    let config = read(&f.config).replace("\"sam\"", &format!("{:?}", "u".repeat(255)));
+    std::fs::write(&f.config, config).unwrap();
+
+    assert!(!f.init("code", &[]).status.success());
+    assert_absent(&f.code.join("thoughts"));
+
+    std::fs::create_dir(f.code.join("thoughts")).unwrap();
+    assert!(!f.init("code", &[]).status.success());
+    assert!(f.code.join("thoughts").is_dir());
+}
+
+#[test]
+fn force_adds_to_the_gitignore_of_a_notes_folder_and_keeps_its_lines() {
+    let f = fixture();
+    let config = read(&f.config).replace("~/thoughts", "~/plain");
+    std::fs::write(&f.config, config).unwrap();
+    let ignore = f.profile.join("plain").join(".gitignore");
+    let own = "# mine\r\ndrafts/\r\n*.tmp\r\nsecret.md";
+    write(&ignore, own);
+
+    f.init_ok("code", &["--force"]);
+
+    let after = read(&ignore);
+    assert!(after.starts_with(own), "{after}");
+    let lines: Vec<_> = after.lines().collect();
+    for line in ["secret.md", ".DS_Store", "*.tmp", "*.bak"] {
+        let count = lines.iter().filter(|found| **found == line).count();
+        assert_eq!(count, 1, "{line}: {after}");
+    }
+    assert!(!after.replace("\r\n", "").contains('\n'), "{after:?}");
+}
+
+#[test]
+fn files_the_system_dropped_in_keep_the_folder_only_beside_a_persons_file() {
+    let names = [".DS_Store", "Thumbs.db", "desktop.ini"];
+    for own in [None, Some("ideas.md")] {
+        let f = fixture();
+        f.init_ok("code", &[]);
+        write_notes(&f, "code", "sam");
+        sync_ok(&f);
+        for name in names {
+            write(&f.thoughts(name), "system\n");
+            write(&f.thoughts("searchable").join("shared").join(name), "x\n");
+        }
+        if let Some(own) = own {
+            write(&f.thoughts(own), "mine\n");
+        }
+
+        let out = run_thoughts(&f, &f.code, &["uninit"]);
+
+        assert!(out.status.success(), "{}", stderr(&out));
+        assert_absent(&f.thoughts("searchable"));
+        assert_eq!(f.code.join("thoughts").exists(), own.is_some());
+        if let Some(own) = own {
+            assert_eq!(read(&f.thoughts(own)), "mine\n");
+            assert!(f.thoughts(".DS_Store").exists());
+        }
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn uninit_keeps_the_guard_while_a_folder_that_stays_cannot_be_checked() {
+    use std::os::unix::fs::PermissionsExt;
+    let f = fixture();
+    f.init_ok("code", &[]);
+    add_guard(&f);
+    let closed = f.thoughts("docs").join("closed");
+    std::fs::create_dir_all(&closed).unwrap();
+    let chmod = |mode| std::fs::set_permissions(&closed, PermissionsExt::from_mode(mode)).unwrap();
+
+    chmod(0o000);
+    let readable = std::fs::read_dir(&closed).is_ok();
+    let out = run_thoughts(&f, &f.code, &["uninit"]);
+    chmod(0o755);
+    if readable {
+        return; // Root reads everything.
+    }
+
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert!(f.thoughts(".git").join("index.lock").exists());
+    assert_absent(&f.thoughts("shared"));
+
+    let out = run_thoughts(&f, &f.code, &["uninit"]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert_absent(&f.thoughts(".git"));
+}
+
+#[cfg(windows)]
+#[test]
+fn uninit_keeps_the_guard_while_a_junction_is_deeper_down() {
+    let f = fixture();
+    f.init_ok("code", &[]);
+    add_guard(&f);
+    let own = f.profile.join("own");
+    write(&own.join("mine.md"), "mine\n");
+    let link = f.thoughts("docs").join("notes");
+    std::fs::create_dir_all(f.thoughts("docs")).unwrap();
+    let made = Command::new("cmd")
+        .args(["/C", "mklink", "/J"])
+        .args([&link, &own])
+        .output()
+        .unwrap();
+    assert!(made.status.success(), "{}", stderr(&made));
+
+    let out = run_thoughts(&f, &f.code, &["uninit"]);
+
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert!(f.thoughts(".git").join("index.lock").exists());
+    assert_eq!(read(&link.join("mine.md")), "mine\n");
+}
+
+#[test]
+fn a_file_that_matches_another_projects_old_note_is_the_persons() {
+    let f = fixture();
+    f.init_ok("one", &[]);
+    let other = f.project("two").join("shared").join("todo.md");
+    write(&other, "todo\n");
+    let note = f.project("one").join("shared").join("plan.md");
+    write(&note, "plan\n");
+    sync_ok(&f);
+
+    let shared = f.thoughts("searchable").join("shared");
+    let own = shared.join("todo.md");
+    write(&own, "todo\n");
+    sync_ok(&f);
+    assert_eq!(read(&own), "todo\n");
+
+    // A copy that lost its note is still known by the project it came from.
+    save_as_new_file(&note, "newer\n");
+    f.init_ok("three", &["--force"]);
+    assert_absent(&shared.join("plan.md"));
+    assert_eq!(read(&own), "todo\n");
+
+    let out = run_thoughts(&f, &f.code, &["uninit"]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert_eq!(read(&own), "todo\n");
+}
+
+/// Each link once made the only copy of a file look like a note.
+#[cfg(unix)]
+#[test]
+fn a_persons_link_never_makes_their_file_in_searchable_a_copy() {
+    use std::os::unix::fs::symlink;
+    let mut lost = Vec::new();
+    for mapped in [true, false] {
+        for command in ["sync", "uninit"] {
+            let f = fixture();
+            if mapped {
+                f.init_ok("code", &[]);
+                write_notes(&f, "code", "sam");
+            }
+            let personal = f.thoughts("searchable").join("personal");
+            let own = [
+                personal.join("folder.md"),
+                f.thoughts("searchable").join("file.md"),
+                f.thoughts("searchable").join("hard.md"),
+            ];
+            write(&own[0], "mine\n");
+            write(&own[1], "mine\n");
+            symlink("searchable/personal", f.thoughts("my-shortcut")).unwrap();
+            symlink("searchable/file.md", f.thoughts("file.md")).unwrap();
+            let elsewhere = f.profile.join("elsewhere");
+            write(&elsewhere.join("hard.md"), "mine\n");
+            std::fs::hard_link(elsewhere.join("hard.md"), &own[2]).unwrap();
+            symlink(&elsewhere, f.thoughts("docs")).unwrap();
+
+            let out = run_thoughts(&f, &f.code, &[command]);
+
+            assert!(out.status.success(), "{}", stderr(&out));
+            for file in own.iter().filter(|file| !file.exists()) {
+                let name = file.file_name().unwrap().to_string_lossy().into_owned();
+                lost.push((command, mapped, name));
+            }
+        }
+    }
+    assert!(lost.is_empty(), "{lost:#?}");
+}
+
+/// Leaves `f` as a second computer: a fresh clone of the notes, a new code repo and a new config.
+fn move_to_second_computer(f: &Fixture, config: &str) {
+    for name in ["thoughts", "code"] {
+        let old = f.profile.join(format!("first-{name}"));
+        std::fs::rename(f.profile.join(name), old).unwrap();
+    }
+    let args = ["clone", "--quiet", "first-thoughts", "thoughts"];
+    git(&f.profile, &f.profile, &args);
+    git(&f.profile, &f.profile, &["init", "--quiet", "code"]);
+    std::fs::write(&f.config, config).unwrap();
+}
+
+/// Ways this could fail: a clone is refused because Git left out the other folder, whoever wrote
+/// the notes and whatever the folders are called; a code repo with a folder of the same name is
+/// taken over; empty folders appear where Git tracks notes, so the next sync deletes them.
+#[test]
+fn a_clone_of_the_notes_is_accepted_when_git_left_out_an_empty_folder() {
+    for (repos, global, note) in [
+        ("repos", "global", "repos/app/shared/plan.md"),
+        ("repos", "global", "repos/other/alice/plan.md"),
+        ("repos", "global", "global/shared/plan.md"),
+        ("projects", "everyone", "projects/app/shared/plan.md"),
+        ("projects", "everyone", "everyone/shared/plan.md"),
+    ] {
+        let f = fixture();
+        let config = read(&f.config)
+            .replace("\"repos\"", &format!("\"{repos}\""))
+            .replace("\"global\"", &format!("\"{global}\""));
+        std::fs::write(&f.config, &config).unwrap();
+        f.init_ok("app", &[]);
+        write(&f.profile.join("thoughts").join(note), "plan\n");
+        sync_ok(&f);
+        move_to_second_computer(&f, &config);
+        let clone = f.profile.join("thoughts");
+        assert!(!(clone.join(repos).exists() && clone.join(global).exists()));
+
+        let out = f.init("app", &[]);
+        assert!(out.status.success(), "{note}: {}", stderr(&out));
+        assert!(clone.join(repos).join("app").join("shared").is_dir());
+        assert!(clone.join(global).join("shared").is_dir());
+        let out = sync_ok(&f);
+        assert!(!stderr(&out).contains("out of date"), "{}", stderr(&out));
+        assert_eq!(read(&clone.join(note)).trim_end(), "plan");
+    }
+}
+
+#[test]
+fn a_clone_missing_a_folder_of_tracked_notes_is_refused() {
+    for (gone, project) in [("repos", "app"), ("repos", "new"), ("global", "app")] {
+        let f = fixture();
+        let config = read(&f.config);
+        f.init_ok("app", &[]);
+        for note in ["repos/app/shared/plan.md", "global/shared/plan.md"] {
+            write(&f.profile.join("thoughts").join(note), "plan\n");
+        }
+        sync_ok(&f);
+        move_to_second_computer(&f, &config);
+        let folder = f.profile.join("thoughts").join(gone);
+        std::fs::rename(&folder, f.profile.join("aside")).unwrap();
+
+        let out = f.init(project, &[]);
+        assert!(!out.status.success(), "{gone}, {project}: init went on");
+        assert!(stderr(&out).contains("are missing"), "{}", stderr(&out));
+        assert!(!folder.exists(), "{gone}, {project}");
+    }
+}
+
+#[test]
+fn a_code_repo_with_a_folder_of_the_same_name_is_refused() {
+    for files in [
+        ["src/main.rs", "repos/web/shared/api.ts"],
+        ["README.md", "repos/web/shared/api.ts"],
+        ["README.md", "global/shared/main.tf"],
+    ] {
+        let f = fixture();
+        let repo = f.profile.join("thoughts");
+        for file in files {
+            write(&repo.join(file), "code\n");
+        }
+        git(&f.profile, &repo, &["add", "--all"]);
+        git(&f.profile, &repo, &["commit", "--quiet", "-m", "Add code"]);
+
+        let out = f.init("app", &[]);
+        assert!(!out.status.success(), "{files:?}: init went on");
+        assert!(stderr(&out).contains("doesn't look like"), "{files:?}");
+        assert!(!(repo.join("repos").exists() && repo.join("global").exists()));
     }
 }

@@ -74,8 +74,15 @@ pub(crate) fn should_install_hook(config: &HyprlayerConfig) -> bool {
 /// `~/.claude/settings.json`; otherwise scrub a prior entry. Failure is
 /// non-fatal (one-line stderr warning).
 pub(crate) fn install_claude_hook_if_applicable(config: &HyprlayerConfig) {
+    let _ = update_claude_hook(config);
+}
+
+/// Returns the one failure that only `telemetry on` should mention.
+pub(crate) fn update_claude_hook(
+    config: &HyprlayerConfig,
+) -> std::result::Result<(), telemetry_hook::SettingsInStore> {
     let Ok(path) = telemetry_hook::settings_path() else {
-        return;
+        return Ok(());
     };
     let result = if should_install_hook(config) {
         telemetry_hook::install_at(&path)
@@ -83,12 +90,17 @@ pub(crate) fn install_claude_hook_if_applicable(config: &HyprlayerConfig) {
         telemetry_hook::uninstall_at(&path)
     };
     if let Err(e) = result {
+        let e = match e.downcast() {
+            Ok(in_store) => return Err(in_store),
+            Err(e) => e,
+        };
         eprintln!(
             "warning: could not update Claude Code Stop hook at {}: {}",
             path.display(),
             e
         );
     }
+    Ok(())
 }
 
 #[cfg(test)]

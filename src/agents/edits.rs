@@ -136,10 +136,11 @@ pub(super) fn store_edits(
     Ok(edits)
 }
 
-/// Every edit at the `replaced` store paths, or that `plans` take out of use.
+/// Every edit that `replaced` or `plans` take out of use, so none that is `still_linked`.
 fn dropped_edits<'a>(
     store_root: &Path,
     replaced: &[PathBuf],
+    still_linked: &[PathBuf],
     plans: impl IntoIterator<Item = &'a FarmPlan>,
     known: [&KnownDigests; 2],
 ) -> Result<Vec<StoreEdit>> {
@@ -157,7 +158,9 @@ fn dropped_edits<'a>(
     let mut edits = BTreeMap::new();
     for path in dropped {
         for edit in store_edits(&path, store_root, Some(known))? {
-            edits.insert(edit.path.clone(), edit);
+            if !still_linked.iter().any(|kept| edit.path.starts_with(kept)) {
+                edits.insert(edit.path.clone(), edit);
+            }
         }
     }
     Ok(edits.into_values().collect())
@@ -220,27 +223,26 @@ fn same_content(a: &Path, b: &Path) -> bool {
 }
 
 /// Saves what is about to be dropped, and returns the line to print once that happened.
-/// Must be the first step of `transaction`, so that failing here changes nothing.
+/// Must come before any change to a link, so that failing here changes nothing.
 pub(super) fn save_dropped_edits<'a>(
     store_root: &Path,
     replaced: &[PathBuf],
+    still_linked: &[PathBuf],
     plans: impl IntoIterator<Item = &'a FarmPlan>,
     known: [&KnownDigests; 2],
+    into: Option<&Path>,
     transaction: &mut ActivationTransaction,
 ) -> Result<Option<String>> {
     // One flat message: startup prints only the outermost error.
-    let stopped = |error: anyhow::Error| {
-        anyhow::anyhow!(
-            "Nothing was changed, because Hyprlayer could not back up the agent files you edited: {error:#}"
-        )
-    };
-    let edits = dropped_edits(store_root, replaced, plans, known).map_err(stopped)?;
-    save_edits(&edits, store_root, transaction).map_err(stopped)
+    let stopped = |error: anyhow::Error| BackupFailed(format!("{error:#}"));
+    let edits = dropped_edits(store_root, replaced, still_linked, plans, known).map_err(stopped)?;
+    Ok(save_edits(&edits, store_root, into, transaction).map_err(stopped)?)
 }
 
 fn save_edits(
     edits: &[StoreEdit],
     store_root: &Path,
+    into: Option<&Path>,
     transaction: &mut ActivationTransaction,
 ) -> Result<Option<String>> {
     if edits.is_empty() {
@@ -269,7 +271,10 @@ fn save_edits(
         )));
     }
 
-    let dir = new_backup_dir(store_root, transaction)?;
+    let dir = match into {
+        Some(dir) => dir.to_path_buf(),
+        None => new_backup_dir(store_root, transaction)?,
+    };
     // Two versions can hold different edits under one name.
     let several = new.iter().any(|edit| edit.generation != new[0].generation);
     for edit in &new {
@@ -313,46 +318,52 @@ pub(super) fn edited_in_place() -> Vec<Edited> {
         return Vec::new();
     };
     // By store path: three folders share each skill.
-    let mut found: BTreeMap<PathBuf, (PathBuf, BTreeSet<&str>)> = BTreeMap::new();
-    for (root, (_, affects)) in roots.iter().zip(FARM_READERS) {
+    type Best = Option<(bool, usize, PathBuf)>;
+    let mut found: BTreeMap<PathBuf, (Best, BTreeSet<&str>)> = BTreeMap::new();
+    for (index, (root, (_, affects))) in roots.iter().zip(FARM_READERS).enumerate() {
         // Their own link into the store: what it holds are plain folders.
-        let entries = match store_target(root, &store_root) {
-            Some(_) => vec![root.clone()],
+        let entries = match link_into_store(root, &store_root) {
+            Some((_, target)) => vec![(root.clone(), target)],
             None => fs::read_dir(root)
                 .into_iter()
                 .flatten()
                 .flatten()
-                .map(|entry| entry.path())
+                .filter_map(|entry| {
+                    let target = store_target(&entry.path(), &store_root)?;
+                    Some((entry.path(), target))
+                })
                 .collect(),
         };
-        for live in entries {
-            let Some(target) = store_target(&live, &store_root) else {
-                continue;
-            };
+        for (live, target) in entries {
             for edit in store_edits(&target, &store_root, None).unwrap_or_default() {
                 let below = edit.path.strip_prefix(&target).unwrap_or(Path::new(""));
                 let shown = match below.as_os_str().is_empty() {
                     true => live.clone(),
                     false => live.join(below),
                 };
-                let (_, readers) = found
-                    .entry(edit.path)
-                    .or_insert_with(|| (shown, BTreeSet::new()));
+                // Under any other name its backup would be hard to find.
+                let own_name = harness_key(&edit.inside).is_some_and(|(_, key)| {
+                    root.parent().is_some_and(|home| shown == home.join(key))
+                });
+                let (rank, readers) = found.entry(edit.path).or_default();
+                let this = (!own_name, index, shown);
+                if rank.as_ref().is_none_or(|best| this < *best) {
+                    *rank = Some(this);
+                }
                 readers.extend(affects);
             }
         }
     }
-    let mut found: Vec<_> = found.into_values().collect();
+    let mut found: Vec<_> = found
+        .into_values()
+        .filter_map(|(best, readers)| Some((best?.2, readers)))
+        .collect();
     found.sort();
     found
         .into_iter()
         .map(|(path, readers)| Edited {
             path: path.display().to_string(),
-            affects: PROVIDERS
-                .iter()
-                .map(|(id, _)| *id)
-                .filter(|id| readers.contains(id))
-                .collect(),
+            affects: in_provider_order(|id| readers.contains(id)),
         })
         .collect()
 }

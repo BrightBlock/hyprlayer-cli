@@ -133,9 +133,14 @@ impl Sandbox {
     }
 
     fn run_under(&self, wrapper: &[&str], args: &[&str]) -> Output {
+        self.run_with(&[], wrapper, args)
+    }
+
+    fn run_with(&self, env: &[(&str, &str)], wrapper: &[&str], args: &[&str]) -> Output {
         let line = [wrapper, &[hyprlayer_bin()], args].concat();
         let mut cmd = Command::new(line[0]);
         isolate(&mut cmd, &self.home)
+            .envs(env.iter().copied())
             .current_dir(&self.home)
             .args(&line[1..])
             .env("HYPRLAYER_DISABLE_BACKGROUND_FLUSH", "1")
@@ -435,7 +440,8 @@ fn startup_warns_and_carries_on_when_the_backup_fails() {
     assert!(out.status.success(), "{}", text(&out));
     serde_json::from_slice::<serde_json::Value>(&out.stdout).unwrap();
     let stderr = String::from_utf8_lossy(&out.stderr);
-    assert!(stderr.contains("could not back up"), "{stderr}");
+    assert_eq!(stderr.matches("could not back up").count(), 1, "{stderr}");
+    assert!(!stderr.contains("Could not check"), "{stderr}");
     assert!(stderr.contains("agent-backups"), "{stderr}");
     assert_eq!(sandbox.read(".claude/agents/a.md"), "my a\n");
 }
@@ -961,4 +967,161 @@ fn downloads_save_edits_before_replacing_or_leaving_a_version() {
             .unwrap()
             .starts_with(sandbox.store("1.6.4"))
     );
+}
+
+#[test]
+fn an_edit_inside_a_folder_that_sits_in_the_store_is_listed() {
+    let sandbox = with_a_linked_folder(".agents", OLD, "claude");
+    sandbox.run(&["ai", "reinstall"]);
+    assert_eq!(edited(&sandbox), serde_json::json!([]));
+
+    sandbox.edit(".agents/skills/review/SKILL.md", "my review\n");
+
+    assert_eq!(
+        edited(&sandbox),
+        serde_json::json!([{
+            "path": sandbox.path(".agents/skills/review/SKILL.md"),
+            "affects": ["codex", "opencode", "antigravity"],
+        }])
+    );
+}
+
+#[test]
+fn replacing_a_folder_linked_too_high_saves_only_what_goes_out_of_use() {
+    let sandbox = with_a_linked_folder(SHARED, VERSION, "claude");
+    sandbox.run(&["ai", "reinstall"]);
+    write(&sandbox.path(".agents/skills/mine/SKILL.md"), "mine\n");
+    // Below the folder that is linked again, so still in use.
+    sandbox.edit(".agents/skills/skills/review/notes.txt", "my notes\n");
+    let path = sandbox.path(SHARED).display().to_string();
+
+    let out = sandbox.ok(&["ai", "resolve", "--json", "--replace", &path]);
+
+    assert_eq!(saved_lines(&out).len(), 1, "{}", text(&out));
+    let folders: Vec<_> = fs::read_dir(sandbox.backups()).unwrap().collect();
+    assert_eq!(folders.len(), 1, "one run makes one backup folder");
+    let saved = files(&sandbox.backups());
+    let bodies: Vec<_> = saved.values().filter(|b| !b.starts_with("link")).collect();
+    assert_eq!(bodies, ["mine\n"], "{saved:?}");
+    assert_eq!(
+        sandbox.read(".agents/skills/review/notes.txt"),
+        "my notes\n"
+    );
+}
+
+#[test]
+fn a_replaced_skill_and_an_edit_of_the_same_name_share_one_backup_folder() {
+    let sandbox = Sandbox::on_an_old_version(Kind::Symlink);
+    sandbox.edit(".claude/skills/review/SKILL.md", "my review\n");
+    fs::remove_file(sandbox.path(".claude/skills/review")).unwrap();
+    write(
+        &sandbox.path(".claude/skills/review/SKILL.md"),
+        "personal\n",
+    );
+    let path = sandbox.path(".claude/skills/review").display().to_string();
+
+    sandbox.ok(&["ai", "resolve", "--replace", &path]);
+
+    assert_eq!(
+        sandbox.saved(),
+        expect(&[
+            (".claude/skills/review/SKILL.md", "personal\n"),
+            ("edited/.claude/skills/review/SKILL.md", "my review\n"),
+        ])
+    );
+}
+
+#[test]
+fn status_shows_an_edit_where_its_backup_will_be() {
+    let sandbox = Sandbox::on_an_old_version(Kind::Symlink);
+    // One name on each side, whichever the folder lists first.
+    for name in ["aaa", "zzz"] {
+        symlink(
+            sandbox.store(OLD).join("claude/skills/review"),
+            sandbox.path(".claude/skills").join(name),
+        )
+        .unwrap();
+    }
+    sandbox.edit(".claude/skills/aaa/SKILL.md", "my review\n");
+    let listed = edited(&sandbox);
+
+    sandbox.ok(&["ai", "reinstall"]);
+
+    let saved = sandbox.saved();
+    let [backup] = saved.keys().collect::<Vec<_>>()[..] else {
+        panic!("{saved:?}");
+    };
+    assert_eq!(listed.as_array().unwrap().len(), 1, "{listed}");
+    assert_eq!(listed[0]["path"], serde_json::json!(sandbox.path(backup)));
+}
+
+#[test]
+fn the_skip_variable_leaves_agent_files_to_the_next_normal_command() {
+    const SKIP: &str = "HYPRLAYER_SKIP_AGENT_CHECK";
+    let sandbox = Sandbox::on_an_old_version(Kind::Symlink);
+    sandbox.edit(".claude/agents/a.md", "my a\n");
+    let before = sandbox.state();
+
+    let out = sandbox.run_with(&[(SKIP, "1")], &[], &["thoughts", "sync"]);
+
+    assert!(!text(&out).contains("agent"), "{}", text(&out));
+    assert_eq!(sandbox.state(), before);
+    // A saved time would delay the next command's check.
+    let config = fs::read_to_string(sandbox.config.join("config.json")).unwrap();
+    let config: serde_json::Value = serde_json::from_str(&config).unwrap();
+    assert!(config["lastAgentCheck"].is_null(), "{config}");
+
+    sandbox.run_with(&[(SKIP, "0")], &[], &["thoughts", "sync"]);
+    assert_eq!(sandbox.read(".claude/agents/a.md"), "new a\n");
+    assert_eq!(
+        sandbox.saved(),
+        expect(&[(".claude/agents/a.md", "my a\n")])
+    );
+
+    let asked = Sandbox::on_an_old_version(Kind::Symlink);
+    asked.run_with(&[(SKIP, "1")], &[], &["ai", "reinstall"]);
+    assert_eq!(asked.read(".claude/agents/a.md"), "new a\n");
+}
+
+#[test]
+fn the_skip_variable_leaves_the_stop_hook_to_commands_that_ask_for_it() {
+    let skip = [("HYPRLAYER_SKIP_AGENT_CHECK", "1")];
+    let hook = "record-from-hook";
+    for settings in [None, Some("{\"mine\": true}\n")] {
+        for asks in [&["telemetry", "on"][..], &["ai", "reinstall"]] {
+            let sandbox = Sandbox::on_an_old_version(Kind::Symlink);
+            let config = serde_json::json!({
+                "version": 4,
+                "disableUpdateCheck": true,
+                "telemetry": {
+                    "mode": "anonymous",
+                    "installationId": "11111111-2222-3333-4444-555555555555",
+                    "deviceSalt": "deadbeefdeadbeefdeadbeefdeadbeef",
+                    "lastEnrollmentCheck": 9_999_999_999u64
+                }
+            });
+            write(&sandbox.config.join("config.json"), &config.to_string());
+            if let Some(body) = settings {
+                write(&sandbox.path(".claude/settings.json"), body);
+            }
+            let agent_files = || {
+                let mut all = sandbox.state();
+                // Telemetry still records the command itself.
+                all.retain(|path, _| !path.contains("hyprlayer/telemetry/"));
+                all
+            };
+            let before = agent_files();
+
+            let out = sandbox.run_with(&skip, &[], &["thoughts", "sync"]);
+
+            assert_eq!(agent_files(), before, "{}", text(&out));
+            for word in ["agent", "hook"] {
+                assert!(!text(&out).contains(word), "{}", text(&out));
+            }
+
+            let asked = sandbox.run_with(&skip, &[], asks);
+            assert!(asked.status.success(), "{}", text(&asked));
+            assert!(sandbox.read(".claude/settings.json").contains(hook));
+        }
+    }
 }
