@@ -12,15 +12,23 @@ use crate::backends::common::{is_system_file, junction_target};
 use crate::backends::notes_guard::ignore_line_for;
 use crate::commands::telemetry::hook::shell_quote;
 
+/// Which index entries to look up on disk.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Tracked {
+    Links,
+    /// Slower, so only once something has gone wrong.
+    Everything,
+}
+
 /// Git on Windows takes a committed junction for a deleted link, and its advice empties the folder behind.
-pub fn refuse_junctions(repo: &Repository, index: &Index) -> Result<()> {
+pub fn refuse_junctions(repo: &Repository, index: &Index, tracked: Tracked) -> Result<()> {
     let Some(top) = repo.workdir() else {
         return Ok(());
     };
     let head = repo.head().and_then(|head| head.peel_to_tree()).ok();
     let mut links: Vec<_> = index
         .iter()
-        .filter(|entry| entry.mode == u32::from(FileMode::Link))
+        .filter(|entry| tracked == Tracked::Everything || entry.mode == u32::from(FileMode::Link))
         .map(|entry| PathBuf::from(String::from_utf8_lossy(&entry.path).into_owned()))
         .collect();
     // One just taken out of Git by hand is wiped by the next pull if the remote still has it.
@@ -40,6 +48,8 @@ pub fn refuse_junctions(repo: &Repository, index: &Index) -> Result<()> {
             Ok(None) => continue,
             Ok(Some(target)) => target,
             Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+            // An ordinary note that can't be read already has its own error.
+            Err(_) if tracked == Tracked::Everything => continue,
             Err(error) => bail!(
                 "{} can't be read, so nothing was committed. It may be a junction, which Git would \
                  use to delete the files behind it. The reason: {error}.",
@@ -60,10 +70,12 @@ pub fn refuse_junctions(repo: &Repository, index: &Index) -> Result<()> {
         let line = ignore_line_for(&link)?;
         let steps = if tracked {
             format!(
-                "Git already tracks it, so ignoring it isn't enough. First remove the junction in \
-                 Command Prompt or PowerShell with `cmd /c rmdir \"{shown}\"`, which keeps the files \
-                 in {}. Then sync again. To have it back once that sync has succeeded, first add \
-                 exactly this line to {ignore_file}, then make the junction again: `{line}`",
+                "Git already tracks this path, so ignoring it isn't enough. First remove the \
+                 junction in Command Prompt or PowerShell with `cmd /c rmdir \"{shown}\"`, which \
+                 keeps the files in {}. Then sync again. That sync removes for everyone what Git \
+                 tracks at this path, such as a note or someone else's link; Git's history keeps \
+                 it. To have the junction back once that sync has succeeded, first add exactly \
+                 this line to {ignore_file}, then make the junction again: `{line}`",
                 target.display()
             )
         } else {
@@ -207,7 +219,10 @@ pub fn refuse_missing_folders(top: &Path, linked: &[PathBuf], gone: &[PathBuf]) 
                 .take(depth)
                 .map(|part| part.as_os_str().to_string_lossy())
                 .collect();
-            let restore = format!("git restore -- {}", shell_quote(&names.join("/")));
+            let restore = format!(
+                "git --literal-pathspecs restore -- {}",
+                shell_quote(&names.join("/"))
+            );
             bail!(
                 "The notes in {} are missing, so nothing was committed. Notes Git would have \
                  recorded as deleted: {}. Bring the folder back, for example by reconnecting its \
