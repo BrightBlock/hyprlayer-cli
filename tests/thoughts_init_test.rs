@@ -745,9 +745,9 @@ fn sync_keeps_the_search_copies_when_the_notes_cannot_be_read() {
     let copy = f.thoughts("searchable").join("shared").join("plan.md");
 
     std::fs::rename(f.project("code"), f.profile.join("aside")).unwrap();
-    let out = sync_ok(&f);
+    let out = run_thoughts(&f, &f.code, &["sync"]);
+    assert!(!out.status.success(), "the missing notes were committed");
     assert_eq!(read(&copy), "code shared\n");
-    assert!(stderr(&out).contains("Couldn't read"), "{}", stderr(&out));
     std::fs::rename(f.profile.join("aside"), f.project("code")).unwrap();
 
     // A link that goes in circles fails like Windows does over ssh: it is there, but can't be followed.
@@ -996,4 +996,44 @@ fn a_file_that_matches_another_projects_old_note_is_the_persons() {
     let out = run_thoughts(&f, &f.code, &["uninit"]);
     assert!(out.status.success(), "{}", stderr(&out));
     assert_eq!(read(&own), "todo\n");
+}
+
+/// Each link once made the only copy of a file look like a note.
+#[cfg(unix)]
+#[test]
+fn a_persons_link_never_makes_their_file_in_searchable_a_copy() {
+    use std::os::unix::fs::symlink;
+    let mut lost = Vec::new();
+    for mapped in [true, false] {
+        for command in ["sync", "uninit"] {
+            let f = fixture();
+            if mapped {
+                f.init_ok("code", &[]);
+                write_notes(&f, "code", "sam");
+            }
+            let personal = f.thoughts("searchable").join("personal");
+            let own = [
+                personal.join("folder.md"),
+                f.thoughts("searchable").join("file.md"),
+                f.thoughts("searchable").join("hard.md"),
+            ];
+            write(&own[0], "mine\n");
+            write(&own[1], "mine\n");
+            symlink("searchable/personal", f.thoughts("my-shortcut")).unwrap();
+            symlink("searchable/file.md", f.thoughts("file.md")).unwrap();
+            let elsewhere = f.profile.join("elsewhere");
+            write(&elsewhere.join("hard.md"), "mine\n");
+            std::fs::hard_link(elsewhere.join("hard.md"), &own[2]).unwrap();
+            symlink(&elsewhere, f.thoughts("docs")).unwrap();
+
+            let out = run_thoughts(&f, &f.code, &[command]);
+
+            assert!(out.status.success(), "{}", stderr(&out));
+            for file in own.iter().filter(|file| !file.exists()) {
+                let name = file.file_name().unwrap().to_string_lossy().into_owned();
+                lost.push((command, mapped, name));
+            }
+        }
+    }
+    assert!(lost.is_empty(), "{lost:#?}");
 }

@@ -7,6 +7,7 @@ mod backends;
 mod cli;
 mod commands;
 mod config;
+mod deletions;
 mod git_ops;
 mod hooks;
 mod http;

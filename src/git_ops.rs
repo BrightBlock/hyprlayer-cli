@@ -1,12 +1,16 @@
 use anyhow::{Context, Result};
 use git2::{Repository, Status, StatusOptions};
+use std::path::{Path, PathBuf};
 use std::time::UNIX_EPOCH;
 
 use crate::backends::notes_guard::git;
+use crate::deletions;
+
+const SKIP_WORKTREE: u16 = git2::IndexEntryExtendedFlag::SKIP_WORKTREE.bits();
 
 pub struct GitRepo {
     repo: Repository,
-    path: std::path::PathBuf,
+    path: PathBuf,
 }
 
 /// What Git calls `text` as it is, and with the line endings it stores on Windows.
@@ -22,7 +26,7 @@ pub fn blob_ids(text: &[u8]) -> Vec<String> {
 }
 
 impl GitRepo {
-    pub fn open(path: &std::path::Path) -> Result<Self> {
+    pub fn open(path: &Path) -> Result<Self> {
         let repo = Repository::open(path)
             .with_context(|| format!("Failed to open git repository at {:?}", path))?;
         Ok(Self {
@@ -31,7 +35,7 @@ impl GitRepo {
         })
     }
 
-    pub fn init(path: &std::path::Path) -> Result<Self> {
+    pub fn init(path: &Path) -> Result<Self> {
         let repo = Repository::init(path)
             .with_context(|| format!("Failed to initialize git repository at {:?}", path))?;
         Ok(Self {
@@ -40,7 +44,7 @@ impl GitRepo {
         })
     }
 
-    pub fn is_repo(path: &std::path::Path) -> bool {
+    pub fn is_repo(path: &Path) -> bool {
         Repository::open(path).is_ok()
     }
 
@@ -82,9 +86,50 @@ impl GitRepo {
         Ok(!self.statuses()?.is_empty())
     }
 
-    pub fn add_all(&self) -> Result<()> {
+    /// Unlike `has_changes`, skips what a commit wouldn't hold, such as notes a sparse checkout omits.
+    pub fn has_staged_changes(&self) -> Result<bool> {
+        let index = self.repo.index()?;
+        let head = self.repo.head().ok().map(|head| head.peel_to_tree());
+        let diff = self
+            .repo
+            .diff_tree_to_index(head.transpose()?.as_ref(), Some(&index), None)?;
+        Ok(diff.deltas().len() > 0)
+    }
+
+    /// Stops if any of `folders` is gone together with the notes tracked in it.
+    pub fn refuse_missing_folders(&self, folders: &[PathBuf]) -> Result<()> {
+        let index = self.repo.index()?;
+        let tracked: Vec<_> = index
+            .iter()
+            .filter(|entry| entry.flags_extended & SKIP_WORKTREE == 0)
+            .map(|entry| PathBuf::from(String::from_utf8_lossy(&entry.path).into_owned()))
+            .collect();
+        deletions::refuse_missing_folders(&self.path, folders, &tracked)
+    }
+
+    /// Leaves the index on disk alone if a note that may still exist would be dropped.
+    pub fn add_all(&self, linked: &[PathBuf]) -> Result<()> {
         let mut index = self.repo.index()?;
-        index.add_all(["*"].iter(), git2::IndexAddOption::DEFAULT, None)?;
+        let left_out: Vec<_> = index
+            .iter()
+            .filter(|entry| entry.flags_extended & SKIP_WORKTREE != 0)
+            .collect();
+        index
+            .add_all(["*"].iter(), git2::IndexAddOption::DEFAULT, None)
+            .with_context(|| {
+                format!(
+                    "Git couldn't read everything in {}, so nothing was committed.",
+                    self.path.display()
+                )
+            })?;
+        // `add_all` takes notes a sparse checkout leaves off the disk for deleted ones.
+        for entry in left_out {
+            let path = String::from_utf8_lossy(&entry.path).into_owned();
+            if index.get_path(Path::new(&path), 0).is_none() {
+                index.add(&entry)?;
+            }
+        }
+        deletions::refuse_unproven(&self.repo, &index, linked)?;
         index.write()?;
         Ok(())
     }

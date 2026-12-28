@@ -62,14 +62,40 @@ pub struct NotesRoot {
     pub path: PathBuf,
     pub repos_dir: String,
     pub global_dir: String,
+    /// Read from the config, not guessed from links, so everything in `path` is notes.
+    pub configured: bool,
 }
 
 impl NotesRoot {
+    pub fn folders(&self) -> Vec<PathBuf> {
+        let named = [&self.repos_dir, &self.global_dir].map(|dir| self.path.join(dir));
+        let whole = self.configured.then(|| self.path.clone());
+        whole.into_iter().chain(named).collect()
+    }
+
+    /// Where `init` last pointed the links, if `shared` and `global` agree on one root.
+    fn of_links(thoughts_dir: &Path) -> Option<Self> {
+        let shared = stored_target(&thoughts_dir.join("shared"))?;
+        let global = stored_target(&thoughts_dir.join("global"))?;
+        let repos = shared.ancestors().nth(2)?;
+        let path = repos.parent()?;
+        if shared.file_name() != Some(OsStr::new("shared")) || !same_path(path, global.parent()?) {
+            return None;
+        }
+        Some(Self {
+            path: path.to_path_buf(),
+            repos_dir: repos.file_name()?.to_str()?.to_string(),
+            global_dir: global.file_name()?.to_str()?.to_string(),
+            configured: false,
+        })
+    }
+
     pub fn of(backend: &BackendConfig) -> Option<Self> {
         Some(Self {
             path: backend.filesystem_content_root()?,
             repos_dir: backend.filesystem_repos_dir()?.to_string(),
             global_dir: backend.filesystem_global_dir()?.to_string(),
+            configured: true,
         })
     }
 }
@@ -236,13 +262,9 @@ fn link_thoughts_into(root: &Path, code_repo: &Path, dirs: &FilesystemDirs) -> R
     let moved = links.iter().any(|(link, target)| {
         stored_target(link).is_some_and(|previous| !same_path(&previous, target))
     }) || !obsolete.is_empty();
-    // Read while the old links still lead to the notes that were copied.
-    let copied = if moved {
-        let notes = search_copies::list_notes(&thoughts_dir).unwrap_or_default();
-        search_copies::Sources::of(&thoughts_dir, &notes)
-    } else {
-        Default::default()
-    };
+    // Read before the links move, since the copies came from where they lead now.
+    let sources = search_copies::Sources::of(&thoughts_dir, &[]);
+    let previous_root = NotesRoot::of_links(&thoughts_dir);
 
     for (link, target) in &links {
         if !link_points_to(link, target) {
@@ -259,9 +281,10 @@ fn link_thoughts_into(root: &Path, code_repo: &Path, dirs: &FilesystemDirs) -> R
             path: root.to_path_buf(),
             repos_dir: dirs.repos_dir.to_string(),
             global_dir: dirs.global_dir.to_string(),
+            configured: true,
         };
-        let mut kept =
-            search_copies::clear(&thoughts_dir.join("searchable"), &copied, &[notes_root]);
+        let roots: Vec<_> = [notes_root].into_iter().chain(previous_root).collect();
+        let mut kept = search_copies::clear(&thoughts_dir.join("searchable"), &sources, &roots);
         kept.retain(|file| {
             file.file_name()
                 .is_some_and(|name| name != ".ignore" && !is_system_file(name))
@@ -563,14 +586,14 @@ fn make_symlink(target: &Path, link: &Path) -> io::Result<()> {
     return std::os::unix::fs::symlink(target, link);
 }
 
-/// Guards junctions that are already there; if it can't, it warns and leaves them alone.
-pub fn protect_existing_junctions(code_repo: &Path, notes_root: Option<&Path>) {
+/// Guards junctions that are already there; if it can't, it leaves them alone and says why.
+#[must_use]
+pub fn protect_existing_junctions(code_repo: &Path, notes_root: Option<&Path>) -> Option<String> {
     if !has_junction(code_repo) {
-        return;
+        return None;
     }
-    if let Err(error) = notes_guard::protect(code_repo, notes_root, Junctions::Existing) {
-        eprintln!("{}", junction_warning(&format!("{error:#}")));
-    }
+    let error = notes_guard::protect(code_repo, notes_root, Junctions::Existing).err()?;
+    Some(junction_warning(&format!("{error:#}")))
 }
 
 /// The same warnings for `status`, which only looks and never writes.
@@ -627,7 +650,7 @@ pub enum GuardAfter {
 /// Removes the links, search copies and guard Hyprlayer made, then the folder if that empties it.
 pub fn remove_thoughts(
     thoughts_dir: &Path,
-    roots: &[NotesRoot],
+    mut roots: Vec<NotesRoot>,
     user: Option<&str>,
 ) -> Result<Uninstalled> {
     let mut result = Uninstalled::default();
@@ -642,12 +665,12 @@ pub fn remove_thoughts(
         remove_link_if_present(&searchable)?;
     }
     notes_guard::forget_searchable(thoughts_dir);
-    // The links may be unreadable, and `clear` keeps what it can't recognise.
-    let notes = search_copies::list_notes(thoughts_dir).unwrap_or_default();
-    let sources = search_copies::Sources::of(thoughts_dir, &notes);
-    result.kept = search_copies::clear(&searchable, &sources, roots);
+    // The config may have changed since, or be gone.
+    roots.extend(NotesRoot::of_links(thoughts_dir));
+    let sources = search_copies::Sources::of(thoughts_dir, &[]);
+    result.kept = search_copies::clear(&searchable, &sources, &roots);
 
-    for link in links_from_init(thoughts_dir, roots, user)? {
+    for link in links_from_init(thoughts_dir, &roots, user)? {
         remove_link_if_present(&link)?;
     }
     for entry in fs::read_dir(thoughts_dir)? {
@@ -737,7 +760,7 @@ fn links_from_init(
     roots: &[NotesRoot],
     user: Option<&str>,
 ) -> Result<Vec<PathBuf>> {
-    let mut places: Vec<_> = roots
+    let places: Vec<_> = roots
         .iter()
         .map(|root| {
             (
@@ -746,17 +769,6 @@ fn links_from_init(
             )
         })
         .collect();
-    // With the config changed or gone, `shared` and `global` still have to agree on one root.
-    if let (Some(shared), Some(global)) = (
-        stored_target(&thoughts_dir.join("shared")),
-        stored_target(&thoughts_dir.join("global")),
-    ) && shared.file_name() == Some(OsStr::new("shared"))
-        && let Some(repos) = shared.ancestors().nth(2)
-        && let (Some(root), Some(global_root)) = (repos.parent(), global.parent())
-        && same_path(root, global_root)
-    {
-        places.push((repos.to_path_buf(), global));
-    }
     let user_linked = user.is_some_and(|user| {
         fs::symlink_metadata(thoughts_dir.join(user)).is_ok_and(|metadata| metadata.is_symlink())
     });
