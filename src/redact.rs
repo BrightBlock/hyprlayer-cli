@@ -10,10 +10,17 @@ const LONG_ENOUGH_FOR_A_TOKEN: usize = 16;
 /// `text` without the user part of its `scheme://` addresses.
 pub fn redact(text: &str) -> String {
     // A quote with a letter, digit or `@` after it is inside a password, not at its end.
-    let address = r#"://((?:[^\s'"`<>]|['"`][^\x00-/:-?\[-`{-~])*)"#;
-    replace(text, address, |address| {
+    let address = r#"://(?:[^\s'"`<>]|['"`][^\x00-/:-?\[-`{-~])*"#;
+    replace(text, address, |found| {
+        let mut shown = String::new();
+        let mut rest = &found[0];
         // More addresses can follow without a space.
-        format!("://{}", redact(&address[1][login_len(&address[1])..]))
+        while let Some(scheme_end) = rest.find("://") {
+            let (before, address) = rest.split_at(scheme_end + 3);
+            shown.push_str(before);
+            rest = &address[login_len(address)..];
+        }
+        shown + rest
     })
 }
 
@@ -26,13 +33,17 @@ pub fn redact_address(address: &str) -> String {
 /// `redact` for what Git or ssh printed about `remote`, which can repeat its password or
 /// token anywhere. A plain user name stays.
 pub fn redact_remote(text: &str, remote: &str) -> String {
-    let (_, login, _) = split_login(remote);
+    let (scheme, login, _) = split_login(remote);
     let login = login.strip_suffix('@').unwrap_or(login);
     let login = login.trim_start_matches(['[', '/']);
     let (user, password) = login.split_once(':').unwrap_or((login, ""));
     // Git may drop only what is before the first `@`.
     let end = password.split_once('@').map_or("", |(_, end)| end);
-    let token = Some(user).filter(|user| looks_like_token(&percent_decoded(user)));
+    // Only ssh prints the user without the address, and a name can look like a token.
+    let is_http = ["http://", "https://"]
+        .iter()
+        .any(|http| scheme.eq_ignore_ascii_case(http));
+    let token = Some(user).filter(|user| !is_http && looks_like_token(&percent_decoded(user)));
 
     // ssh gets the login decoded, and doubles a `\`.
     let pattern = |secret: &str| escape(secret).replace(r"\\", r"\\+");
@@ -202,6 +213,10 @@ mod tests {
                 ),
                 ("https://me:TOKEN@[::1]:80/a", "https://[::1]:80/a"),
                 ("bad::https://TOKEN@h.com/a", "bad::https://h.com/a"),
+                (
+                    "a://b://TOKEN@h.com'x://me:p/TOKEN@i.com' ://TOKEN@j.com",
+                    "a://b://h.com'x://i.com' ://j.com",
+                ),
                 // Without a password, a `/` can't be part of one.
                 (
                     "ssh://alice@gitserver/team/notes@v2.git",
@@ -310,8 +325,8 @@ mod tests {
             ),
             (
                 "https://TOKEN@h.com/a",
-                "Server auth using Basic with user 'TOKEN'",
-                "Server auth using Basic with user '***'",
+                "unable to access 'https://TOKEN@h.com/a/': no",
+                "unable to access 'https://h.com/a/': no",
             ),
             // Beside a `/` or `\`, too.
             (
@@ -388,6 +403,12 @@ mod tests {
     #[test]
     fn a_user_name_is_not_a_secret() {
         for (remote, text) in [
+            // Azure DevOps puts the organization there.
+            (
+                "https://contoso-project-2024@dev.azure.com/contoso-project-2024/n",
+                "no 'https://dev.azure.com/contoso-project-2024/n/': Unable to create \
+                 '/x/contoso-project-2024/contoso-project-docs/.git/index.lock': File exists",
+            ),
             ("jon@nas:a", "jon@nas: Permission denied (publickey)."),
             (r"corp\jon@nas:a", r"corp\\jon@nas: Permission denied"),
             (

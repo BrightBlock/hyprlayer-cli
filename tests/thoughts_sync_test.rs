@@ -1231,10 +1231,13 @@ fn a_user_name_in_a_folder_name_is_kept() {
         "notes-firstname.lastname",
         "GoogleDrive-firstname.lastname@127.0.0.1/My Drive/notes",
         "My firstname.lastname/notes",
+        "contoso-project-2024/notes",
+        "contoso-project-docs",
     ] {
         for origin in [
             "http://firstname.lastname@127.0.0.1:1/remote.git",
             "firstname.lastname@127.0.0.1:remote.git",
+            "https://contoso-project-2024@dev.azure.com/contoso-project-2024/_git/notes",
         ] {
             let said = format!(
                 "fatal: Unable to create '/Users/f/{folder}/.git/index.lock': File exists."
@@ -1359,4 +1362,24 @@ fn status_shows_the_last_commit_without_a_login() {
         text.contains("Merge branch 'main' of https://h.com/a"),
         "{text}"
     );
+}
+
+#[test]
+fn status_is_quick_with_thousands_of_addresses_in_a_subject() {
+    let f = fixture();
+    let subject = "a://".repeat(20_000) + "https://ghp_CANARY@h.com/a";
+    let file = f.profile.join("subject");
+    std::fs::write(&file, &subject).unwrap();
+    let file = file.to_str().unwrap();
+    let args = ["commit", "--quiet", "--allow-empty", "-F", file];
+    git(&f.profile, &f.thoughts, &args);
+    let config = f.config.to_str().unwrap();
+    let args = ["thoughts", "status", "--config-file", config];
+    let started = std::time::Instant::now();
+    let out = run_in(&f.profile, &f.code, &args);
+    let took = started.elapsed();
+    assert!(out.status.success(), "{}: {}", out.status, stderr(&out));
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert!(text.contains(&subject.replace("ghp_CANARY@", "")));
+    assert!(took.as_secs() < 10, "{took:?}");
 }
