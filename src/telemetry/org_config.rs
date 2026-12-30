@@ -206,7 +206,7 @@ pub fn repo_variables_access(owner_repo: &str) -> VariableAccess {
 /// Map a failed `gh variable list` stderr to its access category. Split
 /// out as a pure function so the HTTP-status parsing is unit-testable
 /// against gh's real message strings.
-fn classify_list_failure(stderr: &str) -> VariableAccess {
+pub(super) fn classify_list_failure(stderr: &str) -> VariableAccess {
     // Match both gh's current `HTTP 4xx: …` phrasing and the bare
     // `4xx Not Found`/`Forbidden` form, so a wording change in gh degrades
     // gracefully rather than dropping every failure into `OtherError`.

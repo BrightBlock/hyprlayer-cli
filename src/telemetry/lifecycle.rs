@@ -66,7 +66,10 @@ fn resolve_owner_repo_at(
     org_config::discover_github_owner_repo(&path).ok_or(ResolveError::NotGithub)
 }
 
-fn active_thoughts_repo_path(thoughts: &ThoughtsConfig, cwd: Option<&Path>) -> Option<PathBuf> {
+pub(super) fn active_thoughts_repo_path(
+    thoughts: &ThoughtsConfig,
+    cwd: Option<&Path>,
+) -> Option<PathBuf> {
     if let Some(cwd) = cwd {
         let cwd_str = cwd.display().to_string();
         let eff = thoughts.effective_config_for(&cwd_str);
@@ -113,6 +116,19 @@ pub fn discover_any_corporate_origin(
     })
 }
 
+/// The default backend's repo, then each profile's.
+pub(super) fn git_backend_paths(thoughts: &ThoughtsConfig) -> impl Iterator<Item = PathBuf> {
+    let mut profile_keys: Vec<&String> = thoughts.profiles.keys().collect();
+    profile_keys.sort();
+    std::iter::once(&thoughts.backend)
+        .chain(
+            profile_keys
+                .into_iter()
+                .map(|k| &thoughts.profiles[k].backend),
+        )
+        .filter_map(|backend| backend.thoughts_repo_path())
+}
+
 fn discover_with<F>(
     thoughts: &ThoughtsConfig,
     fetch_fn: F,
@@ -120,17 +136,7 @@ fn discover_with<F>(
 where
     F: Fn(&str) -> Option<(String, Option<String>)>,
 {
-    let mut profile_keys: Vec<&String> = thoughts.profiles.keys().collect();
-    profile_keys.sort();
-    let backends = std::iter::once(&thoughts.backend).chain(
-        profile_keys
-            .into_iter()
-            .map(|k| &thoughts.profiles[k].backend),
-    );
-    for backend in backends {
-        let Some(repo_path) = backend.thoughts_repo_path() else {
-            continue;
-        };
+    for repo_path in git_backend_paths(thoughts) {
         let Some(owner_repo) = org_config::discover_github_owner_repo(&repo_path) else {
             continue;
         };
