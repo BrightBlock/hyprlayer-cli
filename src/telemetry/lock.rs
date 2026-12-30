@@ -42,6 +42,7 @@ enum Problem {
     SshMissing,
     SshFailed,
     NotARepo,
+    UnclearOrigin,
 }
 
 /// Why one repo or notes folder left the question open.
@@ -152,7 +153,12 @@ fn read_origin(folder: &Path) -> Result<Origin, Doubt> {
     }
     let url = String::from_utf8_lossy(&output.stdout);
     // The URL itself is never shown, because it can hold a token.
-    let on_github = match Address::parse(url.trim()) {
+    let address = Address::parse(url.trim());
+    // Without `https://`, a token can end up where Git expects the host.
+    if !url.contains("://") && address.as_ref().is_some_and(Address::has_user_in_path) {
+        return Err(Doubt::new(Problem::UnclearOrigin, &about, ""));
+    }
+    let on_github = match address {
         Some(address) if is_github(&address.host) || address.leads_to_github(&about)? => address,
         _ => {
             vlog!("the origin of {about} is not on GitHub, so it can't hold {KEY}");
@@ -166,8 +172,10 @@ fn read_origin(folder: &Path) -> Result<Origin, Doubt> {
     Ok(Origin::Github(owner_repo))
 }
 
-/// Where a remote URL points, without its user, token and port.
+/// Where a remote URL points, without its password and port.
 struct Address {
+    /// Can be a token, so it is never shown.
+    user: String,
     host: String,
     path: String,
     ssh: bool,
@@ -198,7 +206,8 @@ impl Address {
     }
 
     fn new(authority: &str, path: &str, ssh: bool) -> Self {
-        let server = authority.rsplit('@').next().unwrap_or_default();
+        let authority = authority.trim_start_matches('[');
+        let (login, server) = authority.rsplit_once('@').unwrap_or(("", authority));
         let server = server.trim_start_matches('[');
         let host = match server.split_once(']') {
             Some((host, _)) => host,
@@ -207,21 +216,31 @@ impl Address {
             None => server.split(':').next().unwrap_or_default(),
         };
         Self {
+            user: login.split(':').next().unwrap_or_default().to_string(),
             host: host.to_string(),
             path: path.to_string(),
             ssh,
         }
     }
 
-    /// Asks ssh for the real host, which `~/.ssh/config` can set.
+    fn has_user_in_path(&self) -> bool {
+        let first = self.path.split('/').next();
+        first.is_some_and(|part| part.contains('@'))
+    }
+
+    /// Asks ssh for the real host, which `~/.ssh/config` can set, also for one user only.
     fn leads_to_github(&self, folder: &str) -> Result<bool, Doubt> {
         if !self.ssh {
             return Ok(false);
         }
         let host = &self.host;
+        let login = match self.user.as_str() {
+            "" => String::new(),
+            user => format!("{user}@"),
+        };
         let about = format!("{host}, the host in the origin of {folder}");
         let output = Command::new("ssh")
-            .args(["-G", "--", host])
+            .args(["-G", "--", &format!("{login}{host}")])
             .output()
             .map_err(|error| match error.kind() {
                 ErrorKind::NotFound => Doubt::new(Problem::SshMissing, &about, ""),
@@ -230,11 +249,16 @@ impl Address {
         let settings = String::from_utf8_lossy(&output.stdout);
         let real = settings
             .lines()
-            .find_map(|line| line.strip_prefix("hostname "));
+            .find_map(|line| line.strip_prefix("hostname "))
+            .map(str::trim)
+            .filter(|real| !real.is_empty());
         match real {
-            Some(real) if output.status.success() => Ok(is_github(real.trim())),
+            Some(real) if output.status.success() => Ok(is_github(real)),
             _ => {
-                let said = String::from_utf8_lossy(&output.stderr);
+                let mut said = String::from_utf8_lossy(&output.stderr).into_owned();
+                if !login.is_empty() {
+                    said = said.replace(&login, "");
+                }
                 Err(Doubt::new(Problem::SshFailed, &about, &said))
             }
         }
@@ -252,6 +276,7 @@ impl Address {
 }
 
 fn is_github(host: &str) -> bool {
+    let host = host.strip_suffix('.').unwrap_or(host);
     ["github.com", "www.github.com", "ssh.github.com"]
         .iter()
         .any(|github| host.eq_ignore_ascii_case(github))
@@ -396,6 +421,14 @@ fn still_locked(doubts: &[Doubt], config_flag: &str) -> String {
             ),
             format!(
                 "Correct it by running this in that folder:\n    \
+                 git remote set-url origin https://github.com/<owner>/<repo>.git\n\n\
+                 Then check again:\n{refresh}"
+            ),
+        ),
+        Problem::UnclearOrigin => (
+            format!("the origin of {about} isn't a complete address."),
+            format!(
+                "If it's on GitHub, correct it by running this in that folder:\n    \
                  git remote set-url origin https://github.com/<owner>/<repo>.git\n\n\
                  Then check again:\n{refresh}"
             ),

@@ -50,9 +50,12 @@ if [ -f "$HOME/ssh-error" ]; then /bin/cat "$HOME/ssh-error" >&2; exit 255; fi
 echo "user git"
 if [ -f "$HOME/ssh-silent" ]; then exit 0; fi
 case "$3" in
-    github.com-work) echo "hostname GitHub.com" ;;
-    work-443) echo "hostname ssh.github.com" ;;
-    *) echo "hostname $3" ;;
+    *@github.com-work | github.com-work) echo "hostname GitHub.com" ;;
+    *@work-443) echo "hostname ssh.github.com" ;;
+    *@work-dot) echo "hostname github.com." ;;
+    git@mu) echo "hostname github.com" ;;
+    *@empty) echo "hostname " ;;
+    *) echo "hostname ${3##*@}" ;;
 esac
 echo "port 22"
 "#;
@@ -628,6 +631,8 @@ fn every_form_of_a_github_address_is_asked() {
         "ssh://git@ssh.github.com:443/acme/notes.git",
         "git@github.com:acme/notes.git",
         "git@GitHub.com:/acme/notes.git",
+        "https://github.com./acme/notes.git",
+        "git@github.com.:acme/notes.git",
         "github.com:acme/notes",
         "git@[ssh.github.com:443]:acme/notes.git",
         "[git@ssh.github.com:443]:acme/notes.git",
@@ -636,6 +641,13 @@ fn every_form_of_a_github_address_is_asked() {
         "git@github.com-work:acme/notes.git",
         "ssh://git@github.com-work/acme/notes.git",
         "ssh://git@work-443:443/acme/notes.git",
+        "github.com-work:acme/notes.git",
+        "git@work-dot:acme/notes.git",
+        // Its ssh settings apply only to the user `git`.
+        "git@mu:acme/notes.git",
+        "ssh://git@mu/acme/notes.git",
+        "ssh://git:ghp_CANARY@mu:22/acme/notes.git",
+        "[git@mu:22]:acme/notes.git",
     ];
     for (origin, alias) in plain
         .map(|origin| (origin, false))
@@ -656,6 +668,7 @@ fn every_form_of_a_github_address_is_asked() {
         locked.is_released(origin);
         assert_eq!(locked.asked(), ["me/mine", "acme/notes"], "{origin}");
         assert_eq!(!locked.ssh_calls().is_empty(), alias, "{origin}");
+        assert!(!locked.ssh_calls().contains("CANARY"), "{origin}");
 
         // Its reason and the verbose steps must not show the user or the token.
         let locked = Locked::with_profile(origin);
@@ -675,6 +688,8 @@ fn an_origin_on_another_host_is_skipped() {
         "git@gitlab.com-work:acme/notes.git",
         "ssh://git@git.example.com:2222/acme/notes.git",
         "git@github.com.evil.example:acme/notes.git",
+        "other@mu:acme/notes.git",
+        "git@github.com..:acme/notes.git",
         "ssh://git@[::1]:22/acme/notes.git",
     ];
     let without_ssh = [
@@ -727,6 +742,55 @@ fn an_ssh_host_that_cannot_be_looked_up_keeps_the_lock() {
                 case == "ssh fails",
                 "{text}"
             );
+        }
+    }
+}
+
+#[test]
+fn an_empty_host_from_ssh_keeps_the_lock() {
+    let locked = Locked::with_profile("git@empty:acme/notes.git");
+    let text = locked.stays_locked("ssh gives an empty hostname");
+    assert!(text.contains("ssh couldn't look up empty"), "{text}");
+}
+
+#[test]
+fn a_user_that_ssh_repeats_is_not_printed() {
+    let locked = Locked::with_profile("ssh://ghp_CANARY:x@github.com-work/acme/notes.git");
+    let said = "ghp_CANARY@github.com-work: Bad configuration\n";
+    std::fs::write(locked.home.join("ssh-error"), said).unwrap();
+    let text = locked.stays_locked("ssh repeats the user");
+    assert!(
+        text.contains("github.com-work: Bad configuration"),
+        "{text}"
+    );
+    assert_eq!(
+        locked.ssh_calls().lines().next(),
+        Some("-G -- ghp_CANARY@github.com-work")
+    );
+}
+
+/// Git reads the text before the first colon as an SSH host, and here that is a token.
+#[test]
+fn a_token_in_an_address_without_a_scheme_is_not_printed() {
+    for origin in [
+        "ghp_CANARY:x@github.com/acme/notes",
+        "me:ghp_CANARY@github.com/acme/notes.git",
+        "ghp_CANARY:x@github.com:acme/notes.git",
+    ] {
+        for ssh in ["works", "missing", "fails"] {
+            let locked = Locked::with_profile(origin);
+            match ssh {
+                "missing" => std::fs::remove_file(locked.home.join("bin/ssh")).unwrap(),
+                "fails" => std::fs::write(locked.home.join("ssh-error"), "bad").unwrap(),
+                _ => {}
+            }
+            let text = locked.stays_locked(&format!("no scheme, ssh {ssh}"));
+            assert!(
+                text.lines().next().unwrap().contains("<home>/work"),
+                "{text}"
+            );
+            assert!(!text.contains("@"), "{text}");
+            assert_eq!(locked.ssh_calls(), "", "{origin}");
         }
     }
 }
