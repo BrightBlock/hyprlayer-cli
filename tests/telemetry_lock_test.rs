@@ -42,6 +42,21 @@ if [ -f "$repo/exit" ]; then exit 4; fi
 exit 1
 "#;
 
+/// Stands in for `ssh -G`, because the real ssh reads `~/.ssh` whatever `HOME` says.
+const SSH: &str = r#"#!/bin/sh
+echo "$*" >> "$HOME/ssh-calls"
+if [ "$1 $2 $#" != "-G -- 3" ]; then echo "unexpected arguments" >&2; exit 255; fi
+if [ -f "$HOME/ssh-error" ]; then /bin/cat "$HOME/ssh-error" >&2; exit 255; fi
+echo "user git"
+if [ -f "$HOME/ssh-silent" ]; then exit 0; fi
+case "$3" in
+    github.com-work) echo "hostname GitHub.com" ;;
+    work-443) echo "hostname ssh.github.com" ;;
+    *) echo "hostname $3" ;;
+esac
+echo "port 22"
+"#;
+
 struct Locked {
     _dir: tempfile::TempDir,
     home: PathBuf,
@@ -74,6 +89,7 @@ impl Locked {
         let bin = home.join("bin");
         std::fs::create_dir(&bin).unwrap();
         script(&bin.join("gh"), GH);
+        script(&bin.join("ssh"), SSH);
         let which = Command::new("/bin/sh")
             .args(["-c", "command -v git"])
             .output()
@@ -107,6 +123,20 @@ impl Locked {
         let notes = locked.notes("notes", Some("https://github.com/acme/notes.git"));
         locked.thoughts(git_backend(&notes), &[]);
         locked
+    }
+
+    /// Locked, with `me/mine` lacking the key and a profile whose origin is `origin`.
+    fn with_profile(origin: &str) -> Self {
+        let locked = Self::new();
+        let mine = locked.notes("mine", Some("https://github.com/me/mine.git"));
+        let work = locked.notes("work", Some(origin));
+        locked.thoughts(git_backend(&mine), &[("work", git_backend(&work))]);
+        locked.lacks_key("me/mine");
+        locked
+    }
+
+    fn ssh_calls(&self) -> String {
+        std::fs::read_to_string(self.home.join("ssh-calls")).unwrap_or_default()
     }
 
     fn config(&self) -> PathBuf {
@@ -241,7 +271,7 @@ impl Locked {
             stderr: String::from_utf8(out.stderr).unwrap(),
         };
         for text in [&ran.stdout, &ran.stderr] {
-            assert!(!text.contains("CANARY"), "a key was printed: {text}");
+            assert!(!text.contains("CANARY"), "a secret was printed: {text}");
         }
         ran
     }
@@ -579,6 +609,147 @@ fn notes_without_an_origin_are_skipped() {
     locked.thoughts(git_backend(&locked.notes("local", None)), &[]);
     let text = locked.stays_locked("only local-only notes");
     assert!(text.contains("no GitHub repository is set up"), "{text}");
+}
+
+#[test]
+fn every_form_of_a_github_address_is_asked() {
+    let plain = [
+        "https://github.com/acme/notes.git",
+        "https://github.com/acme/notes/",
+        "https://me@github.com/acme/notes.git",
+        "https://me:ghp_CANARY@github.com/acme/notes.git",
+        "https://ghp_CANARY@GitHub.com:443/acme/notes",
+        "https://GitHub.com/acme/notes.git",
+        "https://www.github.com/acme/notes.git",
+        "http://github.com/acme/notes",
+        "git://github.com/acme/notes.git",
+        "ssh://git@github.com/acme/notes.git",
+        "ssh://git@github.com:22/acme/notes.git",
+        "ssh://git@ssh.github.com:443/acme/notes.git",
+        "git@github.com:acme/notes.git",
+        "git@GitHub.com:/acme/notes.git",
+        "github.com:acme/notes",
+        "git@[ssh.github.com:443]:acme/notes.git",
+        "[git@ssh.github.com:443]:acme/notes.git",
+    ];
+    let aliases = [
+        "git@github.com-work:acme/notes.git",
+        "ssh://git@github.com-work/acme/notes.git",
+        "ssh://git@work-443:443/acme/notes.git",
+    ];
+    for (origin, alias) in plain
+        .map(|origin| (origin, false))
+        .into_iter()
+        .chain(aliases.map(|origin| (origin, true)))
+    {
+        let locked = Locked::with_profile(origin);
+        locked.has_key("acme/notes");
+        let ran = locked.refresh();
+        locked.has_new_key(origin, &ran);
+        assert_eq!(locked.asked(), ["me/mine", "acme/notes"], "{origin}");
+
+        let locked = Locked::with_profile(origin);
+        locked.lacks_key("acme/notes");
+        if !alias {
+            std::fs::remove_file(locked.home.join("bin/ssh")).unwrap();
+        }
+        locked.is_released(origin);
+        assert_eq!(locked.asked(), ["me/mine", "acme/notes"], "{origin}");
+        assert_eq!(!locked.ssh_calls().is_empty(), alias, "{origin}");
+
+        // Its reason and the verbose steps must not show the user or the token.
+        let locked = Locked::with_profile(origin);
+        locked.fails("acme/notes", HTTP_403);
+        let text = locked.stays_locked(origin);
+        assert!(!text.contains("me@"), "{origin}: {text}");
+    }
+
+    let locked = Locked::with_profile("git@github.com-work:Me/Mine.git");
+    locked.is_released("the same repository through an alias");
+    assert_eq!(locked.asked(), ["me/mine"]);
+}
+
+#[test]
+fn an_origin_on_another_host_is_skipped() {
+    let ssh = [
+        "git@gitlab.com-work:acme/notes.git",
+        "ssh://git@git.example.com:2222/acme/notes.git",
+        "git@github.com.evil.example:acme/notes.git",
+        "ssh://git@[::1]:22/acme/notes.git",
+    ];
+    let without_ssh = [
+        "https://me:ghp_CANARY@gitlab.com/acme/notes.git",
+        "https://notgithub.com/acme/notes.git",
+        "https://github.com.evil.example/acme/notes.git",
+        "https://example.com/github.com/acme/notes.git",
+        "file:///srv/github.com/acme/notes.git",
+        "/srv/git@github.com:acme/notes.git",
+        "../notes.git",
+        r"C:\github.com\acme\notes.git",
+    ];
+    for origin in ssh {
+        let locked = Locked::with_profile(origin);
+        locked.is_released(origin);
+        assert_eq!(locked.ssh_calls().lines().count(), 1, "{origin}");
+    }
+    for origin in without_ssh {
+        let locked = Locked::with_profile(origin);
+        std::fs::remove_file(locked.home.join("bin/ssh")).unwrap();
+        locked.is_released(origin);
+    }
+}
+
+#[test]
+fn an_ssh_host_that_cannot_be_looked_up_keeps_the_lock() {
+    let bad = "<home>/.ssh/config: line 1: Bad configuration option: bogus\n\
+        <home>/.ssh/config: terminating, 1 bad configuration options\n";
+    for origin in [
+        "git@github.com-work:acme/notes.git",
+        "ssh://me:ghp_CANARY@github.com-work/acme/notes.git",
+    ] {
+        for (case, why) in [
+            ("ssh missing", "ssh isn't installed"),
+            ("ssh fails", "ssh couldn't look up github.com-work"),
+            ("ssh names no host", "ssh couldn't look up github.com-work"),
+        ] {
+            let locked = Locked::with_profile(origin);
+            match case {
+                "ssh missing" => std::fs::remove_file(locked.home.join("bin/ssh")).unwrap(),
+                "ssh fails" => std::fs::write(locked.home.join("ssh-error"), bad).unwrap(),
+                _ => std::fs::write(locked.home.join("ssh-silent"), "").unwrap(),
+            }
+            let text = locked.stays_locked(case);
+            let first = text.lines().next().unwrap();
+            assert!(first.contains(why), "{case}: {text}");
+            assert!(first.contains("<home>/work"), "{case}: {text}");
+            assert_eq!(
+                text.contains("Bad configuration"),
+                case == "ssh fails",
+                "{text}"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_github_origin_without_owner_and_repo_keeps_the_lock() {
+    for origin in [
+        "https://github.com/acme",
+        "https://ghp_CANARY@github.com/acme/notes/extra",
+        "https://github.com/acme/notes?token=ghp_CANARY",
+        "https://github.com",
+        "ssh://git@github.com:acme/notes.git",
+        "git@github.com:22/acme/notes.git",
+        "git@github.com-work:notes.git",
+    ] {
+        let locked = Locked::with_profile(origin);
+        let text = locked.stays_locked(origin.trim_start_matches("https://ghp_CANARY@"));
+        let first = text.lines().next().unwrap();
+        assert!(
+            first.contains("<home>/work is on GitHub"),
+            "{origin}: {text}"
+        );
+    }
 }
 
 /// Git looks in the folders above, where another repository could answer.

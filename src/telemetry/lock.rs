@@ -7,7 +7,7 @@ use std::process::{Command, Output};
 use anyhow::Result;
 
 use super::lifecycle::{active_thoughts_repo_path, git_backend_paths};
-use super::org_config::{VariableAccess, classify_list_failure, parse_github_owner_repo};
+use super::org_config::{VariableAccess, classify_list_failure};
 use super::verbose::vlog;
 use crate::backends::notes_guard;
 use crate::config::ThoughtsConfig;
@@ -39,14 +39,17 @@ enum Problem {
     GitMissing,
     NotesMissing,
     GitFailed,
+    SshMissing,
+    SshFailed,
+    NotARepo,
 }
 
 /// Why one repo or notes folder left the question open.
 struct Doubt {
     problem: Problem,
-    /// The `owner/repo`, or the notes folder.
+    /// The `owner/repo`, the notes folder, or the SSH host.
     about: String,
-    /// What gh or git printed.
+    /// What gh, git or ssh printed.
     said: String,
 }
 
@@ -148,16 +151,110 @@ fn read_origin(folder: &Path) -> Result<Origin, Doubt> {
         return Err(Doubt::new(Problem::GitFailed, &about, &said));
     }
     let url = String::from_utf8_lossy(&output.stdout);
-    Ok(match parse_github_owner_repo(&url) {
-        Some((owner, repo)) => {
-            vlog!("{about} has the GitHub origin {owner}/{repo}");
-            Origin::Github(format!("{owner}/{repo}"))
-        }
-        None => {
+    // The URL itself is never shown, because it can hold a token.
+    let on_github = match Address::parse(url.trim()) {
+        Some(address) if is_github(&address.host) || address.leads_to_github(&about)? => address,
+        _ => {
             vlog!("the origin of {about} is not on GitHub, so it can't hold {KEY}");
-            Origin::Elsewhere
+            return Ok(Origin::Elsewhere);
         }
-    })
+    };
+    let owner_repo = on_github
+        .owner_repo()
+        .ok_or_else(|| Doubt::new(Problem::NotARepo, &about, ""))?;
+    vlog!("{about} has the GitHub origin {owner_repo}");
+    Ok(Origin::Github(owner_repo))
+}
+
+/// Where a remote URL points, without its user, token and port.
+struct Address {
+    host: String,
+    path: String,
+    ssh: bool,
+}
+
+impl Address {
+    /// `None` for a local path.
+    fn parse(url: &str) -> Option<Self> {
+        if let Some((scheme, rest)) = url.split_once("://") {
+            let (authority, path) = rest.split_once('/').unwrap_or((rest, ""));
+            let ssh = match scheme.to_ascii_lowercase().as_str() {
+                "http" | "https" | "git" => false,
+                "ssh" | "git+ssh" | "ssh+git" => true,
+                _ => return None,
+            };
+            return Some(Self::new(authority, path, ssh));
+        }
+        // Git also takes `[host:port]:path`.
+        let (authority, path) = match url.split_once("]:") {
+            Some((authority, path)) if authority.contains('[') => (authority, path),
+            _ => url.split_once(':')?,
+        };
+        let drive = authority.len() == 1 && (cfg!(windows) || path.starts_with('\\'));
+        if drive || authority.contains('/') {
+            return None;
+        }
+        Some(Self::new(authority, path, true))
+    }
+
+    fn new(authority: &str, path: &str, ssh: bool) -> Self {
+        let server = authority.rsplit('@').next().unwrap_or_default();
+        let server = server.trim_start_matches('[');
+        let host = match server.split_once(']') {
+            Some((host, _)) => host,
+            // Only an IPv6 address has more than one colon.
+            None if server.matches(':').count() > 1 => server,
+            None => server.split(':').next().unwrap_or_default(),
+        };
+        Self {
+            host: host.to_string(),
+            path: path.to_string(),
+            ssh,
+        }
+    }
+
+    /// Asks ssh for the real host, which `~/.ssh/config` can set.
+    fn leads_to_github(&self, folder: &str) -> Result<bool, Doubt> {
+        if !self.ssh {
+            return Ok(false);
+        }
+        let host = &self.host;
+        let about = format!("{host}, the host in the origin of {folder}");
+        let output = Command::new("ssh")
+            .args(["-G", "--", host])
+            .output()
+            .map_err(|error| match error.kind() {
+                ErrorKind::NotFound => Doubt::new(Problem::SshMissing, &about, ""),
+                _ => Doubt::new(Problem::SshFailed, &about, &error.to_string()),
+            })?;
+        let settings = String::from_utf8_lossy(&output.stdout);
+        let real = settings
+            .lines()
+            .find_map(|line| line.strip_prefix("hostname "));
+        match real {
+            Some(real) if output.status.success() => Ok(is_github(real.trim())),
+            _ => {
+                let said = String::from_utf8_lossy(&output.stderr);
+                Err(Doubt::new(Problem::SshFailed, &about, &said))
+            }
+        }
+    }
+
+    fn owner_repo(&self) -> Option<String> {
+        let path = self.path.trim_matches('/');
+        let (owner, repo) = path.strip_suffix(".git").unwrap_or(path).split_once('/')?;
+        let is_name = |name: &str| {
+            let allowed = |c: char| c.is_ascii_alphanumeric() || "-_.".contains(c);
+            !name.is_empty() && name.chars().all(allowed)
+        };
+        (is_name(owner) && is_name(repo)).then(|| format!("{owner}/{repo}"))
+    }
+}
+
+fn is_github(host: &str) -> bool {
+    ["github.com", "www.github.com", "ssh.github.com"]
+        .iter()
+        .any(|github| host.eq_ignore_ascii_case(github))
 }
 
 /// `None` only when GitHub listed the repo's variables and the key isn't one of them.
@@ -285,11 +382,30 @@ fn still_locked(doubts: &[Doubt], config_flag: &str) -> String {
             format!("Git couldn't read the origin of {about}."),
             format!("Fix the problem below, then run:\n{refresh}"),
         ),
+        Problem::SshMissing => (
+            format!("ssh isn't installed, so it couldn't look up {about}."),
+            format!("Install OpenSSH, then run:\n{refresh}"),
+        ),
+        Problem::SshFailed => (
+            format!("ssh couldn't look up {about}."),
+            format!("Fix that host in your SSH settings (~/.ssh/config), then run:\n{refresh}"),
+        ),
+        Problem::NotARepo => (
+            format!(
+                "the origin of {about} is on GitHub, but doesn't name an owner and a repository."
+            ),
+            format!(
+                "Correct it by running this in that folder:\n    \
+                 git remote set-url origin https://github.com/<owner>/<repo>.git\n\n\
+                 Then check again:\n{refresh}"
+            ),
+        ),
     };
     let mut message = format!("Telemetry is still locked, because {why}\n\n{steps}");
     if !first.said.is_empty() {
         let tool = match first.problem {
             Problem::GitFailed => "Git",
+            Problem::SshFailed => "ssh",
             _ => "gh",
         };
         message += &format!("\n\n{tool} said:\n  {}", first.said);
