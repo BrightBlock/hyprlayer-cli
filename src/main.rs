@@ -14,6 +14,7 @@ mod http;
 mod integrity;
 mod orchestrate;
 mod paths;
+mod redact;
 mod release;
 mod secure_fs;
 mod telemetry;

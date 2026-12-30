@@ -986,3 +986,255 @@ fn a_sparse_index_is_explained_and_the_printed_commands_fix_it() {
     assert!(names.contains("repos/otherproj/shared/a.md"), "{names}");
     assert!(ignored.exists());
 }
+
+#[cfg(unix)]
+const TOKEN: &str = "ghp_FAKE0123456789abcdefghijABCDEFGHIJ";
+
+#[cfg(unix)]
+impl Fixture {
+    fn script(&self, name: &str, text: &str) {
+        let bin = self.profile.join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        std::fs::write(bin.join(name), text).unwrap();
+        let mode = std::os::unix::fs::PermissionsExt::from_mode(0o755);
+        std::fs::set_permissions(bin.join(name), mode).unwrap();
+    }
+
+    /// Makes `git <command>` fail with `said`, and leaves every other command to Git.
+    fn git_fails(&self, command: &str, said: &[u8]) {
+        std::fs::write(self.profile.join("said"), said).unwrap();
+        self.script(
+            "git",
+            &format!(
+                "#!/bin/sh\nif [ \"$1\" = {command} ]; then cat \"$HOME/said\" >&2; exit 128; fi\n\
+                 PATH=\"${{PATH#*:}}\" exec git \"$@\"\n"
+            ),
+        );
+    }
+
+    fn set_origin(&self, url: &str) {
+        let args = ["config", "remote.origin.url", url];
+        git(&self.profile, &self.thoughts, &args);
+    }
+
+    /// Syncs with the scripts before the real programs, and expects a failure without a token.
+    fn sync_fails(&self, case: &str) -> String {
+        let path = std::env::var("PATH").unwrap();
+        let out = isolate(&mut Command::new(hyprlayer_bin()), &self.profile)
+            .current_dir(&self.code)
+            .args(["thoughts", "sync", "--config-file"])
+            .arg(&self.config)
+            .env(
+                "PATH",
+                format!("{}:{path}", self.profile.join("bin").display()),
+            )
+            .env("HYPRLAYER_DISABLE_BACKGROUND_FLUSH", "1")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_TERMINAL_PROMPT", "0")
+            .env("NO_PROXY", "127.0.0.1")
+            .env("no_proxy", "127.0.0.1")
+            .env_remove("GIT_ASKPASS")
+            .env_remove("SSH_ASKPASS")
+            .env_remove("GIT_SSH")
+            .env_remove("GIT_SSH_COMMAND")
+            .env_remove("RUST_BACKTRACE")
+            .output()
+            .unwrap();
+        let message = stderr(&out);
+        println!("===== {case}\n{message}");
+        assert_eq!(out.status.code(), Some(1), "{case}: {message}");
+        assert_eq!(out.stdout, b"", "{case}");
+        let lower = message.to_lowercase();
+        assert!(!lower.contains(&TOKEN.to_lowercase()), "{case}: {message}");
+        message
+    }
+}
+
+/// Answers every request with 401, so Git asks for a login.
+#[cfg(unix)]
+fn server_that_wants_a_login() -> u16 {
+    use std::io::{BufRead, BufReader, Write};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    std::thread::spawn(move || {
+        for mut stream in listener.incoming().flatten() {
+            let lines = BufReader::new(stream.try_clone().unwrap()).lines();
+            for line in lines.map_while(Result::ok) {
+                if line.is_empty() {
+                    break;
+                }
+            }
+            let _ = stream.write_all(
+                b"HTTP/1.1 401 X\r\nWWW-Authenticate: Basic realm=\"x\"\r\n\
+                  Content-Length: 0\r\nConnection: close\r\n\r\n",
+            );
+        }
+    });
+    port
+}
+
+#[cfg(unix)]
+#[test]
+fn a_login_in_the_remote_address_is_not_printed_when_git_fails() {
+    let port = server_that_wants_a_login();
+    let host = format!("127.0.0.1:{port}");
+    // Both ways ssh repeats what Git took for the host or the user.
+    let ssh = "#!/bin/sh\nwhile [ $# -gt 2 ]; do shift; done\ncase \"$1\" in\n\
+        *@*) echo \"$1: Permission denied (publickey).\" >&2 ;;\n\
+        *) echo \"ssh: Could not resolve hostname $(echo \"$1\" | tr A-Z a-z): unknown\" >&2 ;;\n\
+        esac\nexit 255\n";
+    for (url, said) in [
+        (
+            format!("http://{TOKEN}@{host}/acme/notes.git"),
+            format!("could not read Password for 'http://{host}'"),
+        ),
+        (
+            format!("https://me:p@ss{TOKEN}@127.0.0.1:1/acme/notes"),
+            "'https://127.0.0.1:1/acme/notes/'".to_string(),
+        ),
+        (
+            format!("https://me:p/ss{TOKEN}@127.0.0.1:1/acme/notes"),
+            "'https://127.0.0.1:1/acme/notes/'".to_string(),
+        ),
+        (
+            format!("{TOKEN}@127.0.0.1/acme/notes"),
+            "'127.0.0.1/acme/notes' does not appear to be a git repository".to_string(),
+        ),
+        (
+            format!("{TOKEN}:x@127.0.0.1/acme/notes"),
+            "ssh: Could not resolve hostname ***: unknown".to_string(),
+        ),
+        (
+            format!("ssh://me:{TOKEN}@127.0.0.1/acme/notes"),
+            "127.0.0.1: Permission denied (publickey).".to_string(),
+        ),
+    ] {
+        for ours in ["git push failed: ", "Couldn't pull the notes: "] {
+            let f = if ours.contains("push") {
+                unpushed_fixture()
+            } else {
+                fixture()
+            };
+            f.script("ssh", ssh);
+            f.set_origin(&url);
+            let message = f.sync_fails(&url);
+            assert!(message.starts_with(&format!("Error: {ours}")), "{message}");
+            assert!(message.contains(&said), "{url}: {message}");
+        }
+    }
+
+    // The token is in the user's settings, not in the address of `origin`.
+    for (key, url) in [
+        ("remote.origin.pushurl", format!("{TOKEN}:x@127.0.0.1/a")),
+        (
+            &*format!("url.{TOKEN}:x@127.0.0.1/.insteadOf"),
+            "gh:".into(),
+        ),
+    ] {
+        let f = unpushed_fixture();
+        f.script("ssh", ssh);
+        f.set_origin("gh:acme/notes");
+        git(&f.profile, &f.thoughts, &["config", key, &url]);
+        let message = f.sync_fails(key);
+        assert!(
+            message.contains("hostname ***: unknown"),
+            "{key}: {message}"
+        );
+    }
+}
+
+/// The desktop app matches these phrases, and paths can hold an `@` too.
+#[cfg(unix)]
+#[test]
+fn what_git_says_loses_only_the_logins() {
+    let said = "To https://ghp_CANARY@h.com/a and ssh://me:ghp_CANARY@h.com/b\n\
+        \x20! [rejected]        main -> main (fetch first)\n\
+        \x20! [rejected]        main -> main (non-fast-forward)\n\
+        fatal: Unable to create '/Users/me@corp.com/.git/index.lock': File exists.\n\
+        the index is locked, says Me <me@corp.com>, not \u{e9} and 'https://h.com/a@v2'.\n\
+        fatal: could not read Password for 'https://ghp_CANARY@h.com': terminal prompts disabled";
+    let shown = said
+        .replace("me:ghp_CANARY@", "")
+        .replace("ghp_CANARY@", "");
+    // Not UTF-8, as from a remote's hook.
+    let bytes: Vec<u8> = said.chars().map(|c| c as u8).collect();
+    let shown = shown.replace('\u{e9}', "\u{fffd}");
+
+    let f = unpushed_fixture();
+    f.git_fails("push", &bytes);
+    let message = f.sync_fails("push");
+    assert_eq!(message, format!("Error: git push failed: {shown}\n"));
+
+    let f = fixture();
+    f.git_fails("pull", &bytes);
+    let message = f.sync_fails("pull");
+    let start = format!("Error: Couldn't pull the notes: {shown}\n\n");
+    assert!(message.starts_with(&start), "{message}");
+    assert!(!message.contains("git pull --rebase"), "{message}");
+    assert!(!message.contains("git push failed"), "{message}");
+
+    // Long output is shortened, and the token must be gone before that.
+    let line = format!("remote: https://{}@h.com/a\n", "ghp_CANARY".repeat(50));
+    f.git_fails("pull", line.repeat(20).as_bytes());
+    let message = f.sync_fails("long pull");
+    assert!(!message.contains("CANARY"), "{message}");
+    assert!(message.contains("remote: https://h.com/a\n"), "{message}");
+    assert!(message.chars().count() < 2000, "{message}");
+}
+
+#[cfg(unix)]
+#[test]
+fn a_failed_abort_does_not_print_a_login() {
+    let f = fixture();
+    f.commit_on_remote("seed.md", "theirs\n");
+    f.note("seed.md", "ours\n");
+    f.git_fails("rebase", b"fatal: no 'https://ghp_CANARY@h.com/a'");
+    let message = f.sync_fails("abort");
+    assert!(message.contains("git rebase --abort failed"), "{message}");
+    assert!(message.contains("fatal: no 'https://h.com/a'"), "{message}");
+    assert!(!message.contains("CANARY"), "{message}");
+}
+
+#[cfg(unix)]
+#[test]
+fn a_token_in_a_remote_address_never_reaches_telemetry_or_a_file() {
+    let f = unpushed_fixture();
+    let mut config: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&f.config).unwrap()).unwrap();
+    config["telemetry"]["mode"] = "anonymous".into();
+    std::fs::write(&f.config, config.to_string()).unwrap();
+    f.set_origin(&format!("{TOKEN}@127.0.0.1/acme/notes"));
+    f.sync_fails("recording");
+    let spool = std::fs::read_to_string(locate_spool(&f.profile)).unwrap();
+    assert!(spool.contains("\"outcome\":\"failure\""), "{spool}");
+    let mut folders = vec![f.profile.clone()];
+    while let Some(folder) = folders.pop() {
+        for entry in std::fs::read_dir(folder).unwrap().flatten() {
+            let path = entry.path();
+            if entry.file_type().unwrap().is_dir() {
+                folders.push(path);
+            } else if path != f.thoughts.join(".git/config") {
+                let text = std::fs::read(&path).unwrap_or_default();
+                let text = String::from_utf8_lossy(&text).to_lowercase();
+                assert!(!text.contains(&TOKEN.to_lowercase()), "{}", path.display());
+            }
+        }
+    }
+}
+
+/// Older Git kept the end of a password with an `@` in the message of a merge.
+#[test]
+fn status_shows_the_last_commit_without_a_login() {
+    let f = fixture();
+    let subject = "Merge branch 'main' of https://ghp_CANARY@h.com/a";
+    let args = ["commit", "--quiet", "--allow-empty", "-m", subject];
+    git(&f.profile, &f.thoughts, &args);
+    let config = f.config.to_str().unwrap();
+    let args = ["thoughts", "status", "--config-file", config];
+    let out = run_in(&f.profile, &f.code, &args);
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        text.contains("Merge branch 'main' of https://h.com/a"),
+        "{text}"
+    );
+}

@@ -937,3 +937,73 @@ fn nothing_changes_when_there_is_no_lock_to_keep() {
         assert!(ran.stderr.starts_with(says), "{case}: {}", ran.stderr);
     }
 }
+
+/// `telemetry_in` fails if a token is printed.
+#[test]
+fn the_verbose_steps_show_an_origin_without_its_login() {
+    for (origin, shown) in [
+        (
+            "https://ghp_CANARY@github.com/acme/notes.git",
+            "https://github.com/acme/notes.git",
+        ),
+        (
+            "https://me:p@ghp_CANARY@github.com/acme/notes",
+            "https://github.com/acme/notes",
+        ),
+        (
+            "ghp_CANARY:x@github.com/acme/notes",
+            "github.com/acme/notes",
+        ),
+        (
+            "me:ghp_CANARY@github.com:acme/notes",
+            "github.com:acme/notes",
+        ),
+        (
+            "git@gitlab.com:acme/notes.git",
+            "git@gitlab.com:acme/notes.git",
+        ),
+    ] {
+        let unlocked = Locked::new();
+        let notes = unlocked.notes("notes", Some(origin));
+        unlocked.thoughts(git_backend(&notes), &[]);
+        unlocked.change(|config| {
+            config["telemetry"]["mode"] = "anonymous".into();
+            config["telemetry"]["apiKeySource"] = "default".into();
+        });
+        let said = format!("thoughts-repo origin '{shown}' is not a recognized GitHub remote");
+        let status = ["status", "--verbose"];
+        let refresh = ["config", "--refresh", "--verbose"];
+        let from_env = [("HYPRLAYER_TELEMETRY_VERBOSE", "1")];
+        for (args, env) in [
+            (&status[..], &[][..]),
+            (&refresh, &[]),
+            (&refresh[..2], &from_env),
+            (&["status", "--json"], &from_env),
+        ] {
+            let ran = unlocked.telemetry_in(&unlocked.home, args, env);
+            assert_eq!(ran.code, 0, "{args:?}: {}", ran.stderr);
+            if args.contains(&"--json") {
+                serde_json::from_str::<Value>(&ran.stdout).unwrap();
+            } else {
+                assert!(ran.stderr.contains(&said), "{args:?}: {}", ran.stderr);
+            }
+        }
+    }
+
+    // Git's own words, when it can't read the origin.
+    let unlocked = Locked::new();
+    let notes = unlocked.notes("notes", Some("x"));
+    unlocked.thoughts(git_backend(&notes), &[]);
+    unlocked.change(|config| {
+        config["telemetry"]["mode"] = "anonymous".into();
+        config["telemetry"]["apiKeySource"] = "default".into();
+    });
+    let git = "#!/bin/sh\necho \"fatal: bad 'https://ghp_CANARY@github.com/a'\" >&2\nexit 128\n";
+    script(&unlocked.home.join("bin/git"), git);
+    let ran = unlocked.telemetry_in(&unlocked.home, &["status", "--verbose"], &[]);
+    assert!(
+        ran.stderr.contains("fatal: bad 'https://github.com/a'"),
+        "{}",
+        ran.stderr
+    );
+}
