@@ -10,6 +10,7 @@ use std::path::Path;
 use std::process::Command;
 
 use super::verbose::vlog;
+use crate::redact::{redact, redact_address};
 
 /// `(owner, repo)` pair from a GitHub remote URL, or `None` if the URL
 /// isn't a GitHub remote we recognize.
@@ -58,7 +59,7 @@ pub fn discover_github_remote(thoughts_repo_path: &Path) -> Option<(String, Stri
         vlog!(
             "`git -C {path} remote get-url origin` exited {}: {}",
             output.status,
-            String::from_utf8_lossy(&output.stderr).trim()
+            redact(&String::from_utf8_lossy(&output.stderr)).trim()
         );
         return None;
     }
@@ -69,7 +70,7 @@ pub fn discover_github_remote(thoughts_repo_path: &Path) -> Option<(String, Stri
             vlog!(
                 "thoughts-repo origin '{}' is not a recognized GitHub remote; \
                  org-managed telemetry keys live in GitHub repo variables",
-                url.trim()
+                redact_address(url.trim())
             );
             None
         }

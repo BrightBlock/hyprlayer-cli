@@ -1,11 +1,13 @@
 //! Lowers the risk of Git deleting notes through junctions; see `docs/thoughts-on-windows.md`.
-//! Depends on no other module here, so `tests/notes_guard_test.rs` can run it on real repos.
+//! Depends only on `redact`, so `tests/notes_guard_test.rs` can run it on real repos.
 
 use anyhow::{Context, Result, bail};
 use std::fs;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
+
+use crate::redact::redact;
 
 const EXCLUDE_LINE: &str = "/thoughts/";
 /// Ends every message that offers real symlinks instead of junctions.
@@ -320,7 +322,7 @@ impl CheckoutAround {
         match output.status.code() {
             Some(0) => Ok(true),
             Some(1) => Ok(false),
-            _ => bail!("{}", String::from_utf8_lossy(&output.stderr).trim()),
+            _ => bail!("{}", said(&output).trim()),
         }
     }
 }
@@ -357,7 +359,7 @@ fn working_folder_at(dir: &Path) -> Result<Repository> {
     };
     let inside = rev_parse("--is-inside-work-tree")?;
     if !inside.status.success() {
-        let stderr = String::from_utf8_lossy(&inside.stderr);
+        let stderr = said(&inside);
         if stderr.contains("not a git repository (or any") {
             return Ok(Repository::None);
         }
@@ -368,8 +370,7 @@ fn working_folder_at(dir: &Path) -> Result<Repository> {
     }
     let top = rev_parse("--show-toplevel")?;
     if !top.status.success() {
-        let stderr = String::from_utf8_lossy(&top.stderr);
-        bail!("Git in {} says: {}", dir.display(), stderr.trim());
+        bail!("Git in {} says: {}", dir.display(), said(&top).trim());
     }
     Ok(Repository::Checkout(path_from(top)?))
 }
@@ -550,11 +551,18 @@ fn is_real_dir(path: &Path) -> Result<bool> {
         .with_context(|| format!("Failed to inspect {}", path.display()))
 }
 
+/// Git's stderr, which can name a remote's address.
+fn said(output: &Output) -> String {
+    redact(&String::from_utf8_lossy(&output.stderr))
+}
+
 fn run(command: &mut Command) -> Result<Output> {
     let output = command.output().context("Failed to run git")?;
     if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        bail!("Git couldn't check this repository: {}", stderr.trim());
+        bail!(
+            "Git couldn't check this repository: {}",
+            said(&output).trim()
+        );
     }
     Ok(output)
 }
@@ -680,10 +688,9 @@ fn commits_with_thoughts(
                  git fetch --refetch --no-filter"
             );
         }
-        let stderr = String::from_utf8_lossy(&output.stderr);
         bail!(
             "Git couldn't check this repository's history: {}",
-            stderr.trim()
+            said(&output).trim()
         );
     }
     Ok(lines_of(&output))

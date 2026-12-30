@@ -12,6 +12,7 @@ use super::verbose::vlog;
 use crate::backends::notes_guard;
 use crate::config::ThoughtsConfig;
 use crate::deletions;
+use crate::redact::redact;
 
 const KEY: &str = "HYPRLAYER_TELEMETRY_KEY";
 
@@ -143,7 +144,7 @@ fn read_origin(folder: &Path) -> Result<Origin, Doubt> {
             _ => Doubt::new(Problem::GitFailed, &about, &error.to_string()),
         })?;
     if !output.status.success() {
-        let said = String::from_utf8_lossy(&output.stderr);
+        let said = redact(&String::from_utf8_lossy(&output.stderr));
         // Older Git exits 128 here, as for any other failure.
         if output.status.code() == Some(2) || said.contains("No such remote") {
             vlog!("{about} has no origin, so it can't hold {KEY}");

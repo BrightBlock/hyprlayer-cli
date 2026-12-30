@@ -6,6 +6,7 @@ use std::time::UNIX_EPOCH;
 
 use crate::backends::notes_guard::git;
 use crate::deletions::{self, Change, Tracked};
+use crate::redact::{redact, redact_remote};
 
 const SKIP_WORKTREE: u16 = git2::IndexEntryExtendedFlag::SKIP_WORKTREE.bits();
 
@@ -255,7 +256,8 @@ impl GitRepo {
         Ok(format!(
             "{} {} ({})",
             commit.id(),
-            commit.summary().unwrap_or("(no message)"),
+            // Git puts the remote's address in the message of a merge.
+            redact(commit.summary().unwrap_or("(no message)")),
             timestamp.to_text_en(
                 chrono_humanize::Accuracy::Rough,
                 chrono_humanize::Tense::Present
@@ -266,6 +268,20 @@ impl GitRepo {
     pub fn remote_url(&self) -> Option<String> {
         let remote = self.repo.find_remote("origin").ok()?;
         remote.url().map(String::from)
+    }
+
+    /// Git's stderr without the passwords and tokens in this repository's remote addresses.
+    fn said(&self, output: &Output) -> String {
+        let said = redact(&String::from_utf8_lossy(&output.stderr));
+        // Names every address, also of a remote with several.
+        let Ok(remotes) = self.git_output(&["remote", "-v"]) else {
+            return said;
+        };
+        // Each line is `<name>\t<address> (push)`.
+        String::from_utf8_lossy(&remotes.stdout)
+            .lines()
+            .filter_map(|line| Some(line.split_once('\t')?.1.rsplit_once(" (")?.0))
+            .fold(said, |said, address| redact_remote(&said, address))
     }
 
     /// Pull with rebase using git command (git2 doesn't support rebase well).
@@ -280,7 +296,7 @@ impl GitRepo {
             return Ok(());
         }
 
-        let stderr = shortened(String::from_utf8_lossy(&output.stderr).trim());
+        let stderr = shortened(self.said(&output).trim());
         // Asked before the abort, because Git translates its CONFLICT lines.
         let conflicted = self
             .git_output(&["ls-files", "--unmerged"])
@@ -300,7 +316,8 @@ impl GitRepo {
         let mut conflicts: Vec<_> = stdout
             .lines()
             .filter(|line| line.starts_with("CONFLICT"))
-            .map(str::to_string)
+            // They can quote a commit's subject.
+            .map(redact)
             .collect();
         if conflicts.is_empty() {
             conflicts.push(stderr);
@@ -402,7 +419,7 @@ impl GitRepo {
                 anyhow::bail!(
                     "Couldn't tell what the pull would change, so nothing was pulled. Git says: {}\n\n\
                      {AFTER_PULL_FAILED}",
-                    shortened(String::from_utf8_lossy(&output.stderr).trim())
+                    shortened(self.said(&output).trim())
                 );
             }
             // Each path follows a field like `:100644 120000 <old> <new> T`.
@@ -435,7 +452,7 @@ impl GitRepo {
             anyhow::bail!(
                 "git rebase --abort failed in {:?}: {}",
                 self.path,
-                String::from_utf8_lossy(&output.stderr).trim()
+                self.said(&output).trim()
             );
         }
         Ok(true)
@@ -470,8 +487,7 @@ impl GitRepo {
             .context("Failed to execute git push")?;
 
         if !output.status.success() {
-            let stderr = String::from_utf8_lossy(&output.stderr);
-            anyhow::bail!("git push failed: {}", stderr.trim());
+            anyhow::bail!("git push failed: {}", self.said(&output).trim());
         }
 
         Ok(())

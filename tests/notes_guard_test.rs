@@ -7,6 +7,9 @@ use common::*;
 #[allow(dead_code)]
 #[path = "../src/backends/notes_guard.rs"]
 mod notes_guard;
+#[allow(dead_code)]
+#[path = "../src/redact.rs"]
+mod redact;
 
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -1217,4 +1220,50 @@ fn an_old_git_does_not_stop_the_lines_around_a_worktree() {
     assert!(lines_for(&r.exclude(), "/inner/b/thoughts/").is_empty());
     assert!(run(true).contains("Update Git"));
     assert_eq!(lines_for(&r.exclude(), "/inner/b/thoughts/").len(), 1);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_login_in_what_git_says_is_not_printed() {
+    use std::os::unix::fs::PermissionsExt;
+    let real = Command::new("which").arg("git").output().unwrap();
+    let real = String::from_utf8(real.stdout).unwrap();
+    for (fails_on, existing, ours) in [
+        ("rev-list", false, "check this repository's history: "),
+        ("--show-prefix", false, "check this repository: "),
+        ("--is-inside-work-tree", true, " says: "),
+        ("--show-toplevel", true, " says: "),
+        ("--work-tree=.", true, "ignores this worktree's notes ("),
+    ] {
+        let r = repo();
+        let checkout = if existing {
+            r.worktree(&r.code, &r.code.join("nested"))
+        } else {
+            r.code.clone()
+        };
+        let bin = r.home.join("bin");
+        write(
+            &bin.join("git"),
+            &format!(
+                "#!/bin/sh\n[ \"$1\" = --version ] && echo 'git version 2.54.0' && exit\n\
+                 for arg; do if [ \"$arg\" = {fails_on} ]; then\n\
+                 echo \"fatal: no 'https://me:ghp_CANARY@github.com/a/b' or https://ghp_CANARY@h.com\" >&2\n\
+                 exit 128; fi; done\nexec {} \"$@\"\n",
+                real.trim()
+            ),
+        );
+        std::fs::set_permissions(bin.join("git"), PermissionsExt::from_mode(0o755)).unwrap();
+        let mut command = r.guard();
+        command.env("GUARD_TEST_REPO", &checkout).env(
+            "PATH",
+            format!("{}:{}", bin.display(), std::env::var("PATH").unwrap()),
+        );
+        if existing {
+            command.env("GUARD_TEST_EXISTING", "1");
+        }
+        let message = stderr(&command.output().unwrap());
+        assert!(!message.contains("CANARY"), "{fails_on}: {message}");
+        let said = format!("{ours}fatal: no 'https://github.com/a/b' or https://h.com");
+        assert!(message.contains(&said), "{fails_on}: {message}");
+    }
 }
