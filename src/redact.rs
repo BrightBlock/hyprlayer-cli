@@ -4,19 +4,17 @@
 use regex_lite::{Captures, Regex, escape};
 
 const LONGEST_HOST: usize = 255;
-/// Shorter names can be ordinary words, so they are only hidden inside an address.
+/// Shorter passwords can be ordinary words, so they are only hidden inside an address.
 const LONG_ENOUGH_FOR_A_TOKEN: usize = 16;
 
 /// `text` without the user part of its `scheme://` addresses.
 pub fn redact(text: &str) -> String {
-    let mut shown = String::with_capacity(text.len());
-    let mut rest = text;
-    while let Some(scheme_end) = rest.find("://") {
-        let (before, address) = rest.split_at(scheme_end + 3);
-        shown.push_str(before);
-        rest = &address[login_len(&address[..address_len(address)])..];
-    }
-    shown + rest
+    // A quote with a letter, digit or `@` after it is inside a password, not at its end.
+    let address = r#"://((?:[^\s'"`<>]|['"`][^\x00-/:-?\[-`{-~])*)"#;
+    replace(text, address, |address| {
+        // More addresses can follow without a space.
+        format!("://{}", redact(&address[1][login_len(&address[1])..]))
+    })
 }
 
 /// A remote address without its user part. A plain `git@` stays.
@@ -25,96 +23,59 @@ pub fn redact_address(address: &str) -> String {
     format!("{scheme}{rest}")
 }
 
-/// `redact` for what Git printed about `remote`, which can repeat its login in other forms.
+/// `redact` for what Git or ssh printed about `remote`, which can repeat its password or
+/// token anywhere. A plain user name stays.
 pub fn redact_remote(text: &str, remote: &str) -> String {
-    let (scheme, login, rest) = split_login(remote);
-    let Some(login) = login.strip_suffix('@') else {
-        // Without an `@`, the login is a token where ssh expects the host.
-        return outside_paths(&redact(text), |text| {
-            let shown = match rest {
-                "" => text.to_string(),
-                _ => text.replace(remote, &redact_address(remote)),
-            };
-            hide_token(&shown, login)
-        });
-    };
-    let login = login.trim_start_matches('[');
-    let host = rest.split(['/', ':', '?', '#', ']']).next();
-    let host = escape(host.unwrap_or_default());
+    let (_, login, _) = split_login(remote);
+    let login = login.strip_suffix('@').unwrap_or(login);
+    let login = login.trim_start_matches(['[', '/']);
+    let (user, password) = login.split_once(':').unwrap_or((login, ""));
+    // Git may drop only what is before the first `@`.
+    let end = password.split_once('@').map_or("", |(_, end)| end);
+    let token = Some(user).filter(|user| looks_like_token(&percent_decoded(user)));
 
-    // Git may drop only the part before the first `@`, and ssh gets the login decoded.
-    let decoded = percent_decoded(login);
-    let ends = [login, &decoded].into_iter().flat_map(|login| {
-        std::iter::successors(Some(login), |end| Some(end.split_once(['@', ':', '/'])?.1))
-    });
-    let ends: Vec<_> = ends.filter(|end| !end.is_empty()).map(escape).collect();
-
+    // ssh gets the login decoded, and doubles a `\`.
+    let pattern = |secret: &str| escape(secret).replace(r"\\", r"\\+");
+    let (mut whole, mut starts, mut short) = (Vec::new(), Vec::new(), Vec::new());
+    for secret in [password, end, token.unwrap_or_default()] {
+        for secret in [secret.to_string(), percent_decoded(secret)] {
+            let mut ends = secret.char_indices().map(|(at, c)| at + c.len_utf8());
+            match ends.nth(LONG_ENOUGH_FOR_A_TOKEN - 1) {
+                Some(start) => {
+                    // Git cuts long messages, so the start is enough.
+                    starts.push(pattern(&secret[..start]));
+                    whole.push(pattern(&secret));
+                }
+                None if secret.is_empty() => {}
+                None => short.push(pattern(&secret)),
+            }
+        }
+    }
     let mut shown = text.to_string();
-    for end in &ends {
-        shown = replace(&shown, &format!("(://){end}@({host})"), "");
+    if !whole.is_empty() {
+        whole.append(&mut starts);
+        let found = format!(r#"(?:{})[^\s'"@:/\\,;)]*"#, whole.join("|"));
+        shown = replace(&shown, &found, |_| "***".to_string());
     }
-    outside_paths(&redact(&shown), |text| {
-        let mut shown = text.to_string();
-        for end in &ends {
-            // Not after a `:`, where a longer login of another address ends the same.
-            let found = format!(r"(^|[^\w.\-/\\:@]){end}@({host})");
-            shown = replace(&shown, &found, "");
-        }
-        // Without a scheme, ssh takes what is before the first colon for the host.
-        if let Some((taken_for_host, _)) = login.split_once(':')
-            && scheme.is_empty()
-        {
-            let name = escape(taken_for_host);
-            let found = format!(r"(\bhost(?:name)? '?){name}([:\s']|$)");
-            shown = replace(&shown, &found, "***");
-        }
-        let parts = login.split(['@', ':', '/']);
-        parts.fold(shown, |shown, part| hide_token(&shown, part))
-    })
+    if !short.is_empty() {
+        let found = format!("(:(?://)?)(?:{})@", short.join("|"));
+        shown = replace(&shown, &found, |found| format!("{}***@", &found[1]));
+    }
+    redact(&shown)
 }
 
-/// Hides `token` where it stands alone, unless it is short enough for an ordinary word.
-fn hide_token(text: &str, token: &str) -> String {
-    // Only its start, because Git cuts long messages.
-    let start: String = token.chars().take(LONG_ENOUGH_FOR_A_TOKEN).collect();
-    if start.chars().count() < LONG_ENOUGH_FOR_A_TOKEN {
-        return text.to_string();
+/// In any case, because ssh prints hosts in lower.
+fn replace(text: &str, found: &str, shown: impl Fn(&Captures) -> String) -> String {
+    match Regex::new(&format!("(?i){found}")) {
+        Ok(found) => found.replace_all(text, shown).into_owned(),
+        Err(_) => "***".to_string(),
     }
-    let word_in_a_path = r#"[^\s'"]*[/\\][^\s'"]*"#;
-    let start = escape(&start);
-    let found = Regex::new(&format!(r#"(?i)({word_in_a_path})|{start}[^\s'":,;)]*"#));
-    let shown = |found: &Captures| found.get(1).map_or("***", |path| path.as_str()).to_string();
-    found.map_or_else(
-        |_| text.to_string(),
-        |found| found.replace_all(text, shown).into_owned(),
-    )
 }
 
-/// Changes only what isn't an absolute or `./` path; in quotes, one can hold spaces.
-fn outside_paths(text: &str, change: impl Fn(&str) -> String) -> String {
-    let start = r"(?:~|\.{1,2}|\w:)?[/\\][^/]";
-    let Ok(paths) = Regex::new(&format!(
-        r#"\B'{start}(?:[^'\n]|\b'\b)*'\B|\B"{start}[^"\n]*"|(?:^|[^\w:/\\.\-]){start}[^\s'"]*"#
-    )) else {
-        return change(text);
-    };
-    let mut shown = String::with_capacity(text.len());
-    let mut done = 0;
-    for path in paths.find_iter(text) {
-        shown += &change(&text[done..path.start()]);
-        shown += path.as_str();
-        done = path.end();
-    }
-    shown + &change(&text[done..])
-}
-
-/// Puts `hidden` between the two groups of `found`, in any case because ssh prints hosts in lower.
-fn replace(text: &str, found: &str, hidden: &str) -> String {
-    let Ok(found) = Regex::new(&format!("(?i){found}")) else {
-        return text.to_string();
-    };
-    let shown = |found: &Captures| format!("{}{hidden}{}", &found[1], &found[2]);
-    found.replace_all(text, shown).into_owned()
+fn looks_like_token(name: &str) -> bool {
+    name.len() >= LONG_ENOUGH_FOR_A_TOKEN
+        && !name.contains('.')
+        && name.contains(|c: char| c.is_ascii_digit())
 }
 
 /// The scheme with its `://`, the user part, and the rest.
@@ -168,10 +129,11 @@ fn login_len_without_scheme(address: &str) -> usize {
         return if is_plain { 0 } else { at + 1 };
     }
     let Some(at) = address.rfind('@') else {
-        let is_token = host.len() >= LONG_ENOUGH_FOR_A_TOKEN
-            && !host.contains('.')
-            && host.contains(|c: char| c.is_ascii_digit());
-        return if is_token { host.len() } else { 0 };
+        return if looks_like_token(host) {
+            host.len()
+        } else {
+            0
+        };
     };
     let after = address[at + 1..].split(['/', ':']).next();
     let names_a_host = after.is_some_and(|after| after.contains('.'));
@@ -181,40 +143,15 @@ fn login_len_without_scheme(address: &str) -> usize {
     at + 1
 }
 
-/// How far the address at the start of `text` goes.
-fn address_len(text: &str) -> usize {
-    let mut characters = text.char_indices().peekable();
-    while let Some((at, character)) = characters.next() {
-        let ends = match character {
-            // Inside a password, more of it follows.
-            '\'' | '"' | '`' => !characters
-                .peek()
-                .is_some_and(|(_, next)| next.is_alphanumeric() || *next == '@'),
-            '<' | '>' => true,
-            _ => character.is_whitespace(),
-        };
-        if ends {
-            return at;
-        }
-    }
-    text.len()
-}
-
 fn percent_decoded(text: &str) -> String {
-    let mut parts = text.split('%');
-    let mut bytes = parts.next().unwrap_or_default().as_bytes().to_vec();
-    for part in parts {
-        let code = part.get(..2);
-        match code.and_then(|code| u8::from_str_radix(code, 16).ok()) {
-            Some(byte) => {
-                bytes.push(byte);
-                bytes.extend(&part.as_bytes()[2..]);
-            }
-            None => {
-                bytes.push(b'%');
-                bytes.extend(part.as_bytes());
-            }
-        }
+    let mut bytes = Vec::new();
+    let mut rest = text.as_bytes();
+    while let [first, after @ ..] = rest {
+        let code = after.get(..2).filter(|_| *first == b'%');
+        let code = code.and_then(|code| std::str::from_utf8(code).ok());
+        let byte = code.and_then(|code| u8::from_str_radix(code, 16).ok());
+        bytes.push(byte.unwrap_or(*first));
+        rest = if byte.is_some() { &after[2..] } else { after };
     }
     String::from_utf8_lossy(&bytes).into_owned()
 }
@@ -351,122 +288,125 @@ mod tests {
     }
 
     #[test]
-    fn what_git_and_ssh_repeat_of_a_remote_is_hidden() {
+    fn a_secret_of_a_remote_is_hidden_wherever_it_is_repeated() {
         let lower = TOKEN.to_lowercase();
         let long = format!("{TOKEN}{}", "x".repeat(5000));
         for (remote, text, expected) in [
+            // ssh takes a token for the host, and prints it in lower case.
             (
                 "TOKEN:x@github.com/a/b",
-                format!("ssh: Could not resolve hostname {lower}: unknown"),
-                "ssh: Could not resolve hostname ***: unknown",
-            ),
-            (
-                "me:TOKEN@github.com/a/b",
-                "ssh: Could not resolve hostname me: tell me".to_string(),
-                "ssh: Could not resolve hostname ***: tell me",
-            ),
-            (
-                "me:TOKEN@github.com/a/b",
-                format!("no '{TOKEN}@github.com/a/b.git' here"),
-                "no 'github.com/a/b.git' here",
-            ),
-            (
-                "TOKEN@github.com/a/b",
-                format!("fatal: '{TOKEN}@github.com/a/b' does not appear"),
-                "fatal: 'github.com/a/b' does not appear",
-            ),
-            (
-                "me@github.com:a/b",
-                "me@github.com: Permission denied (publickey).".to_string(),
-                "github.com: Permission denied (publickey).",
-            ),
-            (
-                "ssh://me:TOKEN@h.com/a",
-                format!("me:{TOKEN}@h.com: Permission denied"),
-                "h.com: Permission denied",
-            ),
-            (
-                "ssh://m%40e:pw%21@h.com/a",
-                "m@e:pw!@h.com: Permission denied".to_string(),
-                "h.com: Permission denied",
-            ),
-            (
-                "https://me:p@s/pw@h.com/a",
-                "no 'https://s/pw@h.com/a/'".to_string(),
-                "no 'https://h.com/a/'",
-            ),
-            (
-                "https://me:pa ss@h.com/a",
-                "no 'https://me:pa ss@h.com/a/'".to_string(),
-                "no 'https://h.com/a/'",
-            ),
-            (
-                "https://TOKEN@h.com/a",
-                format!("Server auth using Basic with user '{TOKEN}'"),
-                "Server auth using Basic with user '***'",
-            ),
-            (
-                "LONG@h.com/a",
-                format!("fatal: '{}", &long[..4000]),
-                "fatal: '***",
-            ),
-            (
-                "https://me@corp.com/a",
-                "Unable to create '/Users/me@corp.com/.git/index.lock': File exists".into(),
-                "Unable to create '/Users/me@corp.com/.git/index.lock': File exists",
-            ),
-            (
-                "http://firstname.lastname@corp.com/a",
-                "Unable to create '/Users/f/GoogleDrive-firstname.lastname@corp.com/My Drive/\
-                 notes-firstname.lastname/.git/index.lock': File exists"
-                    .into(),
-                "Unable to create '/Users/f/GoogleDrive-firstname.lastname@corp.com/My Drive/\
-                 notes-firstname.lastname/.git/index.lock': File exists",
-            ),
-            (
-                "firstname.lastname@corp.com:a/b",
-                "no '/x/My firstname.lastname (firstname.lastname@corp.com)/n', \
-                 \"C:\\a firstname.lastname@corp.com\", /x/firstname.lastname.md or \
-                 C:\\a\\firstname.lastname, firstname.lastname"
-                    .into(),
-                "no '/x/My firstname.lastname (firstname.lastname@corp.com)/n', \
-                 \"C:\\a firstname.lastname@corp.com\", /x/firstname.lastname.md or \
-                 C:\\a\\firstname.lastname, ***",
-            ),
-            (
-                "me:TOKEN@h.com:a",
-                "can't find '/x/host me/n', isn't on host me".into(),
-                "can't find '/x/host me/n', isn't on host ***",
-            ),
-            (
-                "ssh://me:TOKEN@h.com/a",
-                format!("can't read '/x/a b'; me:{TOKEN}@h.com: isn't /known"),
-                "can't read '/x/a b'; h.com: isn't /known",
-            ),
-            // The rest of a longer login is left to the address it came from.
-            (
-                "https://TOKEN@h.com/a",
-                "me:x@h.com: Permission denied".to_string(),
-                "me:x@h.com: Permission denied",
-            ),
-            (
-                "https://me:p /TOKEN@h.com/a",
-                format!("no 'https://me:p /{TOKEN}@h.com/a/'"),
-                "no 'https://h.com/a/'",
+                "Could not resolve hostname LOWER: unknown",
+                "Could not resolve hostname ***: unknown",
             ),
             (
                 "TOKEN:a/b",
-                format!("no host {lower}: '{TOKEN}:a/b'"),
-                "no host ***: ':a/b'",
+                "no host LOWER: 'TOKEN:a/b'",
+                "no host ***: '***:a/b'",
             ),
             (
-                "https://firstname.lastname@h.com/a",
-                "Unable to create '/Users/firstname.lastname/.git/index.lock': File exists".into(),
-                "Unable to create '/Users/firstname.lastname/.git/index.lock': File exists",
+                "TOKEN@github.com/a/b",
+                "'TOKEN@github.com/a/b' does not appear",
+                "'***@github.com/a/b' does not appear",
+            ),
+            (
+                "https://TOKEN@h.com/a",
+                "Server auth using Basic with user 'TOKEN'",
+                "Server auth using Basic with user '***'",
+            ),
+            // Beside a `/` or `\`, too.
+            (
+                "ssh://corp%5Cjon:TOKEN@h.com/a",
+                r"corp\\jon:TOKEN@h.com: Permission denied",
+                r"corp\\jon:***@h.com: Permission denied",
+            ),
+            (
+                "TOKEN@h.com:a",
+                "ControlPath too long ('/Users/me/.ssh/cm-TOKEN@h.com:22' >= 104 bytes)",
+                "ControlPath too long ('/Users/me/.ssh/cm-***@h.com:22' >= 104 bytes)",
+            ),
+            (
+                "https://me:TOKEN@h.com/a",
+                r"'/x/TOKEN/n' C:\TOKEN\n TOKENs/TOKEN",
+                r"'/x/***/n' C:\***\n ***/***",
+            ),
+            // Git cuts long messages.
+            ("LONG@h.com/a", "fatal: 'CUT", "fatal: '***"),
+            // All of a password, whatever it holds.
+            (
+                "ssh://me:0123456789abcdef%40s%2Fe%5Cc%3Ar,t@h.com/a",
+                r"me:0123456789abcdef@s/e\\c:r,t@h.com: no",
+                "me:***@h.com: no",
+            ),
+            (
+                r"ssh://me:0123\56789abcdefgh@h.com/a",
+                r"me:0123\\56789abcdefgh@h.com: no",
+                "me:***@h.com: no",
+            ),
+            (
+                "https://me:p /TOKEN@h.com/a",
+                "no 'https://me:p /TOKEN@h.com/a/'",
+                "no 'https://h.com/a/'",
+            ),
+            // Git drops only the part before the first `@`.
+            (
+                "me:p@ssTOKEN@h.com:a",
+                "To ssTOKEN@h.com:a",
+                "To ***@h.com:a",
+            ),
+            (
+                "https://me:p@s/pw@h.com/a",
+                "no 'https://s/pw@h.com/a/'",
+                "no 'https://h.com/a/'",
+            ),
+            // A short password only as part of an address.
+            (
+                "ssh://m%40e:pw%21@h.com/a",
+                "m@e:pw!@h.com: no",
+                "m@e:***@h.com: no",
+            ),
+            (
+                "https://me:pa ss@h.com/a",
+                "no 'https://me:pa ss@h.com/a/'",
+                "no 'https://h.com/a/'",
+            ),
+            (
+                "me:main@h.com:a",
+                "main -> main, me:MAIN@h.com, /x/main@h.com",
+                "main -> main, me:***@h.com, /x/main@h.com",
             ),
         ] {
-            let remote = remote.replace("TOKEN", TOKEN).replace("LONG", &long);
-            assert_eq!(redact_remote(&text, &remote), expected);
+            let fill = |text: &str| {
+                text.replace("TOKEN", TOKEN)
+                    .replace("LOWER", &lower)
+                    .replace("LONG", &long)
+                    .replace("CUT", &long[..4000])
+            };
+            assert_eq!(redact_remote(&fill(text), &fill(remote)), expected);
+        }
+    }
+
+    #[test]
+    fn a_user_name_is_not_a_secret() {
+        for (remote, text) in [
+            ("jon@nas:a", "jon@nas: Permission denied (publickey)."),
+            (r"corp\jon@nas:a", r"corp\\jon@nas: Permission denied"),
+            (
+                "ssh://corp%5Cfirstnamelastname@nas/a",
+                r"corp\\firstnamelastname@nas: Permission denied",
+            ),
+            ("me:TOKEN@h.com:a", "Could not resolve hostname me: tell me"),
+            (
+                "https://personal-access-token:TOKEN@h.com/a",
+                "use a personal-access-token",
+            ),
+            (
+                "http://firstname.lastname2@corp.com/a",
+                "Unable to create '/x/GoogleDrive-firstname.lastname2@corp.com/My Drive/\
+                 notes-firstname.lastname2/.git/index.lock': File exists. firstname.lastname2",
+            ),
+        ] {
+            let remote = remote.replace("TOKEN", TOKEN);
+            assert_eq!(redact_remote(text, &remote), text, "{remote}");
         }
     }
 }

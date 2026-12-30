@@ -1098,7 +1098,7 @@ fn a_login_in_the_remote_address_is_not_printed_when_git_fails() {
         ),
         (
             format!("{TOKEN}@127.0.0.1/acme/notes"),
-            "'127.0.0.1/acme/notes' does not appear to be a git repository".to_string(),
+            "'***@127.0.0.1/acme/notes' does not appear to be a git repository".to_string(),
         ),
         (
             format!("{TOKEN}:x@127.0.0.1/acme/notes"),
@@ -1106,7 +1106,7 @@ fn a_login_in_the_remote_address_is_not_printed_when_git_fails() {
         ),
         (
             format!("ssh://me:{TOKEN}@127.0.0.1/acme/notes"),
-            "127.0.0.1: Permission denied (publickey).".to_string(),
+            "me:***@127.0.0.1: Permission denied (publickey).".to_string(),
         ),
     ] {
         for ours in ["git push failed: ", "Couldn't pull the notes: "] {
@@ -1146,7 +1146,7 @@ fn a_login_in_the_remote_address_is_not_printed_when_git_fails() {
 /// A remote can have several addresses, and ssh names the login of the one that fails.
 #[cfg(unix)]
 #[test]
-fn no_address_of_a_remote_shows_its_login() {
+fn no_address_of_a_remote_shows_its_secret() {
     let ssh = "#!/bin/sh\nwhile [ $# -gt 2 ]; do shift; done\n\
         echo \"$1: Permission denied (publickey).\" >&2\nexit 255\n";
     let with_password = format!("ssh://jon:{TOKEN}@127.0.0.1/a");
@@ -1171,11 +1171,15 @@ fn no_address_of_a_remote_shows_its_login() {
                 git(&f.profile, &f.thoughts, &["config", "--add", &key, url]);
             }
             let message = f.sync_fails(&format!("{key} {urls:?}"));
-            assert!(message.contains("Permission denied"), "{message}");
-            assert!(!message.contains("jon"), "{message}");
             // Git stops at the first address that fails.
-            let shows_plain = message.contains("git@127.0.0.1: Permission denied");
-            assert_eq!(shows_plain, urls[0] == plain, "{message}");
+            let named = match urls[0] {
+                url if url == plain => "git@127.0.0.1",
+                url if url == with_password => "jon:***@127.0.0.1",
+                url if url == only_token => "***@127.0.0.1",
+                _ => "***",
+            };
+            let said = format!("Error: git push failed: {named}: Permission denied");
+            assert!(message.starts_with(&said), "{message}");
         }
     }
 
@@ -1191,6 +1195,32 @@ fn no_address_of_a_remote_shows_its_login() {
         message,
         "Error: git push failed: fatal: no 'https://h.com/a'\n"
     );
+}
+
+/// The wording is that of OpenSSH 10, which doubles a `\`.
+#[cfg(unix)]
+#[test]
+fn ssh_errors_keep_the_user_name_and_hide_a_token_beside_a_slash() {
+    let ssh = "#!/bin/sh\nwhile [ $# -gt 2 ]; do shift; done\n\
+        user=$(printf %s \"${1%@*}\" | sed 's/\\\\/&&/g')\n\
+        printf '%s\\n' \"ControlPath too long ('/x/cm-$user@h:22' >= 104 bytes)\" \\\n\
+        \"$user@h: Permission denied (publickey).\" >&2\nexit 255\n";
+    for (url, user) in [
+        (format!("ssh://corp%5Cjon:{TOKEN}@h/a"), r"corp\\jon:***"),
+        (format!("{TOKEN}@h:a"), "***"),
+        (r"corp\jon@h:a".to_string(), r"corp\\jon"),
+        ("jon@h:a".to_string(), "jon"),
+    ] {
+        let f = unpushed_fixture();
+        f.script("ssh", ssh);
+        f.set_origin(&url);
+        let message = f.sync_fails(&url);
+        let said = format!(
+            "Error: git push failed: ControlPath too long ('/x/cm-{user}@h:22' >= 104 bytes)\n\
+             {user}@h: Permission denied (publickey).\n"
+        );
+        assert!(message.starts_with(&said), "{message}");
+    }
 }
 
 /// The app finds the lock by this line, and people need the path in it.

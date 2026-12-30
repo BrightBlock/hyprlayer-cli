@@ -270,7 +270,7 @@ impl GitRepo {
         remote.url().map(String::from)
     }
 
-    /// Git's stderr without the logins in this repository's remote addresses.
+    /// Git's stderr without the passwords and tokens in this repository's remote addresses.
     fn said(&self, output: &Output) -> String {
         let said = redact(&String::from_utf8_lossy(&output.stderr));
         // Names every address, also of a remote with several.
