@@ -273,16 +273,15 @@ impl GitRepo {
     /// Git's stderr without the logins in this repository's remote addresses.
     fn said(&self, output: &Output) -> String {
         let said = redact(&String::from_utf8_lossy(&output.stderr));
-        let names = self.repo.remotes();
-        let remotes = names.iter().flat_map(|names| names.iter().flatten());
-        remotes
-            .filter_map(|name| self.repo.find_remote(name).ok())
-            .fold(said, |said, remote| {
-                let urls = [Some(remote.url_bytes()), remote.pushurl_bytes()];
-                urls.into_iter().flatten().fold(said, |said, url| {
-                    redact_remote(&said, &String::from_utf8_lossy(url))
-                })
-            })
+        // Names every address, also of a remote with several.
+        let Ok(remotes) = self.git_output(&["remote", "-v"]) else {
+            return said;
+        };
+        // Each line is `<name>\t<address> (push)`.
+        String::from_utf8_lossy(&remotes.stdout)
+            .lines()
+            .filter_map(|line| Some(line.split_once('\t')?.1.rsplit_once(" (")?.0))
+            .fold(said, |said, address| redact_remote(&said, address))
     }
 
     /// Pull with rebase using git command (git2 doesn't support rebase well).
@@ -317,7 +316,8 @@ impl GitRepo {
         let mut conflicts: Vec<_> = stdout
             .lines()
             .filter(|line| line.starts_with("CONFLICT"))
-            .map(str::to_string)
+            // They can quote a commit's subject.
+            .map(redact)
             .collect();
         if conflicts.is_empty() {
             conflicts.push(stderr);

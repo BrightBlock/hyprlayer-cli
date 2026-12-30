@@ -938,6 +938,20 @@ fn nothing_changes_when_there_is_no_lock_to_keep() {
     }
 }
 
+#[test]
+fn a_login_in_gits_error_is_not_printed() {
+    let locked = Locked::with_notes();
+    let config = locked.home.join("notes/.git/config");
+    let mut text = std::fs::read_to_string(&config).unwrap();
+    text += "[url \"https://jon:ghp_CANARY@github.com/\"]\n\tinsteadOf\n";
+    std::fs::write(&config, text).unwrap();
+    let text = locked.stays_locked("insteadOf without a value");
+    assert!(
+        text.contains("'url.https://github.com/.insteadof'"),
+        "{text}"
+    );
+}
+
 /// `telemetry_in` fails if a token is printed.
 #[test]
 fn the_verbose_steps_show_an_origin_without_its_login() {

@@ -1143,6 +1143,98 @@ fn a_login_in_the_remote_address_is_not_printed_when_git_fails() {
     }
 }
 
+/// A remote can have several addresses, and ssh names the login of the one that fails.
+#[cfg(unix)]
+#[test]
+fn no_address_of_a_remote_shows_its_login() {
+    let ssh = "#!/bin/sh\nwhile [ $# -gt 2 ]; do shift; done\n\
+        echo \"$1: Permission denied (publickey).\" >&2\nexit 255\n";
+    let with_password = format!("ssh://jon:{TOKEN}@127.0.0.1/a");
+    let only_token = format!("ssh://{TOKEN}@127.0.0.1/a");
+    let no_scheme = format!("{TOKEN}:x@127.0.0.1/a");
+    let plain = "git@127.0.0.1:a/b";
+    for key in ["pushurl", "url"] {
+        for urls in [
+            [&*with_password, plain],
+            [plain, &with_password],
+            [&no_scheme, plain],
+            [plain, &no_scheme],
+            [&only_token, &with_password],
+        ] {
+            let f = unpushed_fixture();
+            f.script("ssh", ssh);
+            let key = format!("remote.origin.{key}");
+            if key.ends_with(".url") {
+                git(&f.profile, &f.thoughts, &["config", "--unset", &key]);
+            }
+            for url in urls {
+                git(&f.profile, &f.thoughts, &["config", "--add", &key, url]);
+            }
+            let message = f.sync_fails(&format!("{key} {urls:?}"));
+            assert!(message.contains("Permission denied"), "{message}");
+            assert!(!message.contains("jon"), "{message}");
+            // Git stops at the first address that fails.
+            let shows_plain = message.contains("git@127.0.0.1: Permission denied");
+            assert_eq!(shows_plain, urls[0] == plain, "{message}");
+        }
+    }
+
+    // Git can't list the addresses, but names one.
+    let f = unpushed_fixture();
+    let said = format!("fatal: no 'https://jon:{TOKEN}@h.com/a'");
+    f.git_fails("push", said.as_bytes());
+    let stub = std::fs::read_to_string(f.profile.join("bin/git")).unwrap();
+    let no_list = "#!/bin/sh\nif [ \"$1\" = remote ]; then exit 128; fi";
+    f.script("git", &stub.replace("#!/bin/sh", no_list));
+    let message = f.sync_fails("no list of addresses");
+    assert_eq!(
+        message,
+        "Error: git push failed: fatal: no 'https://h.com/a'\n"
+    );
+}
+
+/// The app finds the lock by this line, and people need the path in it.
+#[cfg(unix)]
+#[test]
+fn a_user_name_in_a_folder_name_is_kept() {
+    for folder in [
+        "notes-firstname.lastname",
+        "GoogleDrive-firstname.lastname@127.0.0.1/My Drive/notes",
+        "My firstname.lastname/notes",
+    ] {
+        for origin in [
+            "http://firstname.lastname@127.0.0.1:1/remote.git",
+            "firstname.lastname@127.0.0.1:remote.git",
+        ] {
+            let said = format!(
+                "fatal: Unable to create '/Users/f/{folder}/.git/index.lock': File exists."
+            );
+            let f = unpushed_fixture();
+            f.set_origin(origin);
+            f.git_fails("push", said.as_bytes());
+            let message = f.sync_fails(folder);
+            assert_eq!(message, format!("Error: git push failed: {said}\n"));
+        }
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn the_subject_in_a_conflict_line_loses_a_login() {
+    let f = fixture();
+    let other = f.profile.join("other");
+    f.commit_on_remote("seed.md", "theirs\n");
+    git(&f.profile, &other, &["rm", "--quiet", "seed.md"]);
+    git(&f.profile, &other, &["commit", "--quiet", "-m", "gone"]);
+    git(&f.profile, &other, &["push", "--quiet"]);
+    std::fs::write(f.thoughts.join("seed.md"), "ours\n").unwrap();
+    let subject = "see https://ghp_CANARY@h.com/a";
+    git(&f.profile, &f.thoughts, &["commit", "-qam", subject]);
+    let message = f.sync_fails("conflict");
+    assert!(message.contains("CONFLICT"), "{message}");
+    assert!(message.contains("see https://h.com/a"), "{message}");
+}
+
 /// The desktop app matches these phrases, and paths can hold an `@` too.
 #[cfg(unix)]
 #[test]
