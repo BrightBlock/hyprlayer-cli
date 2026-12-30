@@ -12,6 +12,7 @@ pub mod event;
 pub mod flush;
 pub mod identify;
 pub mod lifecycle;
+pub mod lock;
 pub mod org_config;
 pub mod posthog;
 pub mod privacy;

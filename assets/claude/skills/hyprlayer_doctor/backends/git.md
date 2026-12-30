@@ -47,7 +47,7 @@ Inputs from the dispatcher: `GitConfig { thoughtsRepo, reposDir, globalDir }`, t
 
 ## 7. GitHub CLI (`gh`)
 
-- `gh` underpins pull-request and commit-push flows, and is also how hyprlayer reads org-managed telemetry config (`HYPRLAYER_TELEMETRY_KEY` / `HYPRLAYER_ORG_ID` repo variables — see `src/telemetry/org_config.rs`). When it's missing or unauthenticated, telemetry **silently** falls back to anonymous mode.
+- `gh` underpins pull-request and commit-push flows, and is also how hyprlayer reads org-managed telemetry config (`HYPRLAYER_TELEMETRY_KEY` / `HYPRLAYER_ORG_ID` repo variables — see `src/telemetry/org_config.rs`). When it's missing or unauthenticated, telemetry **silently** falls back to anonymous mode. If an org key is already locked in, the lock stays, and `hyprlayer telemetry config --refresh` exits 1 and says why.
 - Installed? `command -v gh` returns 0. ⚠ (not ❌) if absent — git-backend reads/writes still work locally; remediation: install https://cli.github.com.
 - Authenticated? `gh auth status` returns 0 (it prints to **stderr**, so capture `2>&1`; a 5s timeout is plenty). ⚠ if installed but unauthed; remediation: `gh auth login`.
 - Diagnostic tie-in: if telemetry seems stuck on anonymous despite an org key being set, point the user at `hyprlayer telemetry status --verbose` (or `hyprlayer telemetry config --refresh --verbose`), which traces the exact `gh`/`git` resolution step that failed.

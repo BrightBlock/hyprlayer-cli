@@ -79,7 +79,7 @@ impl BundleChoiceArgs {
     }
 }
 
-fn config_flag(config: &ConfigArgs) -> String {
+pub(crate) fn config_flag(config: &ConfigArgs) -> String {
     let file = config.config_file.as_ref();
     file.map_or(String::new(), |file| format!(" --config-file \"{file}\""))
 }

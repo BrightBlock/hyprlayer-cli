@@ -1,8 +1,10 @@
 use anyhow::Result;
 
 use crate::cli::TelemetryConfigArgs;
+use crate::commands::ai::reinstall::config_flag;
 use crate::config::{HyprlayerConfig, KeySource, TelemetryMode};
 use crate::telemetry::lifecycle::{ResolveError, auto_elevate_if_org_keyed, resolve_owner_repo};
+use crate::telemetry::lock::{self, Lock};
 use crate::telemetry::verbose::vlog;
 use crate::telemetry::{identify, org_config, unix_now};
 
@@ -28,7 +30,7 @@ pub fn config(args: TelemetryConfigArgs) -> Result<()> {
     }
 
     if refresh {
-        run_refresh(&mut cfg, &config_path)?;
+        run_refresh(&mut cfg, &config_path, &config_flag(&config))?;
         return Ok(());
     }
 
@@ -61,7 +63,11 @@ pub fn config(args: TelemetryConfigArgs) -> Result<()> {
 
 /// Force-pull HYPRLAYER_TELEMETRY_KEY / HYPRLAYER_ORG_ID from the thoughts
 /// repo on GitHub.
-fn run_refresh(cfg: &mut HyprlayerConfig, config_path: &std::path::Path) -> Result<()> {
+fn run_refresh(
+    cfg: &mut HyprlayerConfig,
+    config_path: &std::path::Path,
+    config_flag: &str,
+) -> Result<()> {
     if cfg.telemetry.mode == TelemetryMode::Off {
         eprintln!(
             "Telemetry is off; refresh would shell out to `gh`/`git`.\n\n\
@@ -69,6 +75,20 @@ fn run_refresh(cfg: &mut HyprlayerConfig, config_path: &std::path::Path) -> Resu
              hyprlayer telemetry on"
         );
         return Ok(());
+    }
+    if cfg.telemetry.is_locked() {
+        match lock::check(cfg.thoughts.as_ref(), config_flag)? {
+            Lock::Found {
+                owner_repo,
+                key,
+                org_id,
+            } => apply_org_key(cfg, &owner_repo, key, org_id),
+            Lock::Gone => {
+                vlog!("the organization's key is gone; telemetry is no longer locked");
+                release_lock(cfg);
+            }
+        }
+        return save_refreshed(cfg, config_path);
     }
     let owner_repo = match resolve_owner_repo(cfg) {
         Ok(r) => {
@@ -92,13 +112,9 @@ fn run_refresh(cfg: &mut HyprlayerConfig, config_path: &std::path::Path) -> Resu
     };
 
     if let Some(key) = org_config::fetch_telemetry_key(&owner_repo) {
-        cfg.telemetry.api_key = Some(key);
-        cfg.telemetry.api_key_source = KeySource::Github;
         // Refresh org tag only while the org-managed key is in effect.
-        if let Some(org) = org_config::fetch_org_id(&owner_repo) {
-            cfg.telemetry.org_id = Some(org);
-        }
-        vlog!("org-managed key applied; telemetry is now identified for {owner_repo}");
+        let org_id = org_config::fetch_org_id(&owner_repo);
+        apply_org_key(cfg, &owner_repo, key, org_id);
     } else {
         // Only classify (an extra `gh variable list` shell-out) when the
         // operator asked to see the detail. A readable repo with no key is
@@ -131,6 +147,19 @@ fn run_refresh(cfg: &mut HyprlayerConfig, config_path: &std::path::Path) -> Resu
         }
         release_lock(cfg);
     }
+    save_refreshed(cfg, config_path)
+}
+
+fn apply_org_key(cfg: &mut HyprlayerConfig, owner_repo: &str, key: String, org_id: Option<String>) {
+    cfg.telemetry.api_key = Some(key);
+    cfg.telemetry.api_key_source = KeySource::Github;
+    if org_id.is_some() {
+        cfg.telemetry.org_id = org_id;
+    }
+    vlog!("org-managed key applied; telemetry is now identified for {owner_repo}");
+}
+
+fn save_refreshed(cfg: &mut HyprlayerConfig, config_path: &std::path::Path) -> Result<()> {
     cfg.telemetry.last_config_refresh = unix_now();
     let mode_elevated = auto_elevate_if_org_keyed(cfg);
 
@@ -329,9 +358,8 @@ mod tests {
         assert_eq!(reloaded.telemetry.api_key.as_deref(), Some("phc_corp"));
     }
 
-    /// `--refresh` is the org's release path and must NOT be blocked.
-    /// `NoBackend` short-circuits the gh shellout in this unit test;
-    /// we're only asserting the lock guard didn't fire.
+    /// `--refresh` is the org's release path and must NOT be blocked by the lock guard.
+    /// With no backend it fails for another reason, before any gh shellout.
     #[test]
     fn config_refresh_not_blocked_by_lock() {
         let dir = tempdir().unwrap();
@@ -340,7 +368,7 @@ mod tests {
 
         let result = config(build_args(&path, None, None, false, true));
         assert!(
-            result.is_ok(),
+            !matches!(&result, Err(error) if error.is::<LockedError>()),
             "refresh must not be lock-blocked: {result:?}"
         );
     }
