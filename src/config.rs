@@ -5,6 +5,8 @@ use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 
+use crate::backends::anytype::DEFAULT_ANYTYPE_TOKEN_ENV;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default, clap::ValueEnum)]
 #[serde(rename_all = "lowercase")]
 pub enum BackendKind {
@@ -106,6 +108,23 @@ impl Default for BackendConfig {
 }
 
 impl BackendConfig {
+    /// Field by field for one kind. After a switch the whole value counts, or kinds would mix.
+    fn merge(&mut self, loaded: &Self, ours: &Self) {
+        match (self, loaded, ours) {
+            (Self::Git(saved), Self::Git(loaded), Self::Git(ours)) => saved.merge(loaded, ours),
+            (Self::Obsidian(saved), Self::Obsidian(loaded), Self::Obsidian(ours)) => {
+                saved.merge(loaded, ours)
+            }
+            (Self::Notion(saved), Self::Notion(loaded), Self::Notion(ours)) => {
+                saved.merge(loaded, ours)
+            }
+            (Self::Anytype(saved), Self::Anytype(loaded), Self::Anytype(ours)) => {
+                saved.merge(loaded, ours)
+            }
+            (saved, loaded, ours) => merge_value(saved, loaded, ours),
+        }
+    }
+
     pub fn kind(&self) -> BackendKind {
         match self {
             BackendConfig::Git(_) => BackendKind::Git,
@@ -242,6 +261,79 @@ impl BackendConfig {
     }
 }
 
+impl GitConfig {
+    fn merge(&mut self, loaded: &Self, ours: &Self) {
+        let Self {
+            thoughts_repo,
+            repos_dir,
+            global_dir,
+        } = ours;
+        merge_value(
+            &mut self.thoughts_repo,
+            &loaded.thoughts_repo,
+            thoughts_repo,
+        );
+        merge_value(&mut self.repos_dir, &loaded.repos_dir, repos_dir);
+        merge_value(&mut self.global_dir, &loaded.global_dir, global_dir);
+    }
+}
+
+impl ObsidianConfig {
+    fn merge(&mut self, loaded: &Self, ours: &Self) {
+        let Self {
+            vault_path,
+            vault_subpath,
+            repos_dir,
+            global_dir,
+        } = ours;
+        merge_value(&mut self.vault_path, &loaded.vault_path, vault_path);
+        merge_value(
+            &mut self.vault_subpath,
+            &loaded.vault_subpath,
+            vault_subpath,
+        );
+        merge_value(&mut self.repos_dir, &loaded.repos_dir, repos_dir);
+        merge_value(&mut self.global_dir, &loaded.global_dir, global_dir);
+    }
+}
+
+impl NotionConfig {
+    fn merge(&mut self, loaded: &Self, ours: &Self) {
+        let Self {
+            parent_page_id,
+            database_id,
+        } = ours;
+        merge_value(
+            &mut self.parent_page_id,
+            &loaded.parent_page_id,
+            parent_page_id,
+        );
+        merge_value(&mut self.database_id, &loaded.database_id, database_id);
+    }
+}
+
+impl AnytypeConfig {
+    fn merge(&mut self, loaded: &Self, ours: &Self) {
+        let Self {
+            space_id,
+            type_id,
+            api_token_env,
+        } = ours;
+        merge_value(&mut self.space_id, &loaded.space_id, space_id);
+        merge_value(&mut self.type_id, &loaded.type_id, type_id);
+        // `thoughts init` fills in the default only where no name was chosen.
+        let is_fallback = loaded.api_token_env.is_none()
+            && api_token_env.as_deref() == Some(DEFAULT_ANYTYPE_TOKEN_ENV);
+        if self.api_token_env.is_none() || !is_fallback {
+            merge_value(
+                &mut self.api_token_env,
+                &loaded.api_token_env,
+                api_token_env,
+            );
+        }
+    }
+}
+
 fn dispatch_mismatch(expected: BackendKind, actual: BackendKind) -> anyhow::Error {
     anyhow::anyhow!("{expected} backend dispatched on {actual} config")
 }
@@ -322,11 +414,19 @@ fn merge_entries<T: PartialEq + Clone>(
     saved: &mut HashMap<String, T>,
     loaded: &HashMap<String, T>,
     ours: &HashMap<String, T>,
+    merge: impl Fn(&mut T, &T, &T),
 ) {
     saved.retain(|key, _| ours.contains_key(key) || !loaded.contains_key(key));
     for (key, value) in ours {
-        if loaded.get(key) != Some(value) {
-            saved.insert(key.clone(), value.clone());
+        let before = loaded.get(key);
+        if before == Some(value) {
+            continue;
+        }
+        match (saved.get_mut(key), before) {
+            (Some(saved), Some(before)) => merge(saved, before, value),
+            _ => {
+                saved.insert(key.clone(), value.clone());
+            }
         }
     }
 }
@@ -335,6 +435,13 @@ fn merge_entries<T: PartialEq + Clone>(
 #[serde(rename_all = "camelCase")]
 pub struct ProfileConfig {
     pub backend: BackendConfig,
+}
+
+impl ProfileConfig {
+    fn merge(&mut self, loaded: &Self, ours: &Self) {
+        let Self { backend } = ours;
+        self.backend.merge(&loaded.backend, backend);
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -588,13 +695,30 @@ impl ThoughtsConfig {
             profiles,
         } = ours;
         merge_value(&mut self.user, &loaded.user, user);
-        merge_value(&mut self.backend, &loaded.backend, backend);
+        self.backend.merge(&loaded.backend, backend);
         merge_entries(
             &mut self.repo_mappings,
             &loaded.repo_mappings,
             repo_mappings,
+            |saved, _, ours| *saved = ours.clone(),
         );
-        merge_entries(&mut self.profiles, &loaded.profiles, profiles);
+        merge_entries(
+            &mut self.profiles,
+            &loaded.profiles,
+            profiles,
+            ProfileConfig::merge,
+        );
+        // `profile delete` would have refused, had it seen the new mapping.
+        for (repo, mapping) in repo_mappings {
+            if loaded.repo_mappings.get(repo) != Some(mapping)
+                && let Some(name) = mapping.profile()
+                && let Some(profile) = profiles.get(name)
+            {
+                self.profiles
+                    .entry(name.to_string())
+                    .or_insert_with(|| profile.clone());
+            }
+        }
     }
 
     pub fn is_thoughts_configured(&self) -> bool {
@@ -1265,6 +1389,62 @@ mod tests {
         {"mode": "anonymous", "installationId": "i", "deviceSalt": "s"}}"#;
     const LOCKED: &str = r#"{"version": 4, "telemetry": {"mode": "anonymous", "apiKey": "old",
         "apiKeySource": "github", "installationId": "i", "deviceSalt": "s"}}"#;
+
+    /// What is saved when `first` and `last` were both made from `loaded`.
+    fn both_saved(loaded: &str, first: &str, last: &str) -> BackendConfig {
+        let wrap = |backend: &str| {
+            format!(r#"{{"version": 4, "thoughts": {{"user": "u", "backend": {backend}}}}}"#)
+        };
+        let (_dir, path, mut both) = at_once(&wrap(loaded));
+        for (config, backend) in both.iter_mut().zip([first, last]) {
+            config.thoughts_mut().backend = serde_json::from_str(backend).unwrap();
+            config.save(&path).unwrap();
+        }
+        let saved = HyprlayerConfig::read(&path).unwrap().0;
+        saved.thoughts.unwrap().backend
+    }
+
+    #[test]
+    fn every_backend_field_merges_on_its_own() {
+        for (kind, fields) in [
+            ("git", &["thoughtsRepo", "reposDir", "globalDir"][..]),
+            (
+                "obsidian",
+                &["vaultPath", "vaultSubpath", "reposDir", "globalDir"],
+            ),
+            ("notion", &["parentPageId", "databaseId"]),
+            ("anytype", &["spaceId", "typeId", "apiTokenEnv"]),
+        ] {
+            let with = |changed: &[usize]| {
+                let mut backend = serde_json::json!({ "kind": kind });
+                for (i, field) in fields.iter().enumerate() {
+                    let value = if changed.contains(&i) { "new" } else { "old" };
+                    backend[*field] = value.into();
+                }
+                backend.to_string()
+            };
+            for i in 0..fields.len() {
+                let others: Vec<_> = (0..fields.len()).filter(|other| *other != i).collect();
+                let all: Vec<_> = (0..fields.len()).collect();
+                let saved = both_saved(&with(&[]), &with(&[i]), &with(&others));
+                let wanted: BackendConfig = serde_json::from_str(&with(&all)).unwrap();
+                assert_eq!(saved, wanted, "{kind} {}", fields[i]);
+            }
+        }
+    }
+
+    #[test]
+    fn a_fallback_token_name_gives_way_to_a_chosen_one() {
+        let named = |name: &str| {
+            format!(r#"{{"kind": "anytype", "spaceId": "s", "apiTokenEnv": "{name}"}}"#)
+        };
+        let none = r#"{"kind": "anytype", "spaceId": "s"}"#;
+        for (first, last) in [("MINE", "ANYTYPE_API_KEY"), ("ANYTYPE_API_KEY", "MINE")] {
+            let saved = both_saved(none, &named(first), &named(last));
+            let saved = saved.as_anytype().unwrap().api_token_env.clone();
+            assert_eq!(saved.as_deref(), Some("MINE"));
+        }
+    }
 
     #[test]
     fn two_first_runs_share_one_identity() {

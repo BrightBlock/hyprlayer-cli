@@ -706,6 +706,213 @@ exit 1
         json!(["identified", key, "github", format!("{key}-org")])
     }
 
+    /// Whether `pid` has the lock file open, which it does once it has loaded the config.
+    fn is_saving(pid: u32) -> bool {
+        let name = ".config.json.lock";
+        if let Ok(files) = std::fs::read_dir(format!("/proc/{pid}/fd")) {
+            let mut targets = files.flatten().filter_map(|f| f.path().read_link().ok());
+            return targets.any(|target| target.ends_with(name));
+        }
+        let out = Command::new("lsof")
+            .args(["-nP", "-w", "-p", &pid.to_string()])
+            .output()
+            .unwrap();
+        String::from_utf8_lossy(&out.stdout).contains(name)
+    }
+
+    impl World {
+        /// Held between loading the config and saving it.
+        fn hold_save(&self, repo: &str, args: &[&str]) -> Held {
+            use fs2::FileExt;
+            let lock = std::fs::File::create(self.lock_file()).unwrap();
+            lock.lock_exclusive().unwrap();
+            let child = self.with_gh(repo, args, &self.github, "").spawn().unwrap();
+            let pid = child.id();
+            let held = Held {
+                child: Some(child),
+                release: Box::new(move || {
+                    let _ = FileExt::unlock(&lock);
+                }),
+                args: args.join(" "),
+            };
+            let start = Instant::now();
+            while !is_saving(pid) {
+                assert!(start.elapsed() < PATIENCE, "{} never saved", held.args);
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            // The next command makes a lock file of its own, so only this one waits.
+            std::fs::remove_file(self.lock_file()).unwrap();
+            held
+        }
+
+        /// Repo `a`, mapped to the profile if there is one, and repo `b`, not added yet.
+        fn with_backend(backend: &Value, profile: Option<&str>) -> Self {
+            let world = world(telemetry("off"));
+            // Setting up Anytype must not reach the real ones.
+            for cli in ["claude", "codex"] {
+                let path = world.home.join("bin").join(cli);
+                std::fs::write(&path, "#!/bin/sh\nexit 0\n").unwrap();
+                std::fs::set_permissions(&path, PermissionsExt::from_mode(0o755)).unwrap();
+            }
+            world.repo("b");
+            let a = world.repo("a").display().to_string();
+            world.change(|config| {
+                let thoughts = &mut config["thoughts"];
+                match profile {
+                    Some(name) => {
+                        thoughts["profiles"] = json!({ name: { "backend": backend } });
+                        thoughts["repoMappings"] = json!({ a: { "repo": "a", "profile": name } });
+                    }
+                    None => {
+                        thoughts["backend"] = backend.clone();
+                        thoughts["repoMappings"] = json!({ a: "a" });
+                    }
+                }
+            });
+            world
+        }
+
+        fn backend(&self, profile: Option<&str>) -> Value {
+            let thoughts = &self.load()["thoughts"];
+            match profile {
+                Some(name) => thoughts["profiles"][name]["backend"].clone(),
+                None => thoughts["backend"].clone(),
+            }
+        }
+
+        /// The username stays out of every stored event.
+        fn assert_anonymous(&self) {
+            let spool = std::fs::read_to_string(locate_spool(&self.home)).unwrap_or_default();
+            assert!(
+                !spool.contains("identify") && !spool.contains("sam"),
+                "{spool}"
+            );
+        }
+    }
+
+    fn anytype() -> Value {
+        json!({ "kind": "anytype", "spaceId": "s", "apiTokenEnv": "OLD" })
+    }
+
+    #[test]
+    fn two_changes_to_one_backend_are_both_kept() {
+        let cases = [
+            (
+                anytype(),
+                ["storage", "set-type-id", "T"],
+                ["--api-token-env", "NEW"],
+                json!({ "kind": "anytype", "spaceId": "s", "typeId": "T", "apiTokenEnv": "NEW" }),
+            ),
+            (
+                json!({ "kind": "notion", "parentPageId": "old" }),
+                ["storage", "set-database-id", "D"],
+                ["--parent-page-id", "new"],
+                json!({ "kind": "notion", "parentPageId": "new", "databaseId": "D" }),
+            ),
+        ];
+        for (backend, set_id, change, both) in &cases {
+            for profile in [None, Some("work")] {
+                let mut add = [&init("b")[..], change].concat();
+                if let Some(name) = profile {
+                    add.extend(["--profile", name]);
+                }
+                let (id, add) = (("a", &set_id[..]), ("b", &add[..]));
+                for (first, last) in [(id, add), (add, id)] {
+                    let world = World::with_backend(backend, profile);
+                    let held = world.hold_save(last.0, last.1);
+                    let ran = world.run_keyed(first.0, first.1, "").ok();
+                    let before = std::fs::read_to_string(&world.config).unwrap();
+                    let late = held.finish().ok();
+                    record("one-backend", &before, &world, &[&ran, &late]);
+                    assert_eq!(world.backend(profile), *both, "last: {}", late.args);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_backend_of_another_kind_is_never_mixed() {
+        let notion = json!({ "kind": "notion", "parentPageId": "p" });
+        let typed =
+            json!({ "kind": "anytype", "spaceId": "s", "typeId": "T", "apiTokenEnv": "OLD" });
+        let switch = ["--backend", "notion", "--parent-page-id", "p"];
+        let switch = [&init("b")[..], &switch].concat();
+        let (id, switch) = (
+            ("a", &["storage", "set-type-id", "T"][..]),
+            ("b", &switch[..]),
+        );
+        for (first, last, saved) in [(id, switch, &notion), (switch, id, &typed)] {
+            let world = World::with_backend(&anytype(), None);
+            let held = world.hold_save(last.0, last.1);
+            world.run_keyed(first.0, first.1, "").ok();
+            held.finish().ok();
+            assert_eq!(world.backend(None), *saved);
+        }
+    }
+
+    #[test]
+    fn a_repo_added_to_a_profile_deleted_meanwhile_keeps_the_profile() {
+        let world = World::with_backend(&git_backend(), Some("work"));
+        world.change(|config| config["thoughts"]["repoMappings"] = json!({}));
+        let add = [&init("b")[..], &["--profile", "work"]].concat();
+        let held = world.hold_save("b", &add);
+        let delete = ["thoughts", "profile", "delete", "work"];
+        world.run_keyed(".", &delete, "").ok();
+        assert_eq!(world.backend(Some("work")), Value::Null);
+        held.finish().ok();
+        assert_eq!(world.backend(Some("work")), git_backend());
+        let b = world.home.join("b").display().to_string();
+        assert_eq!(
+            world.load()["thoughts"]["repoMappings"],
+            json!({ b: { "repo": "b", "profile": "work" } })
+        );
+    }
+
+    #[test]
+    fn a_profile_deleted_by_force_stays_deleted() {
+        let world = World::with_backend(&git_backend(), Some("work"));
+        let held = world.hold_save("b", &init("b"));
+        let delete = ["thoughts", "profile", "delete", "work", "--force"];
+        world.run_keyed(".", &delete, "").ok();
+        held.finish().ok();
+        assert_eq!(world.backend(Some("work")), Value::Null);
+    }
+
+    #[test]
+    fn opting_out_keeps_the_username_out_of_the_events() {
+        let world = world(telemetry("anonymous"));
+        let identified = ["telemetry", "init", "--mode", "identified"];
+        let held = world.hold_in_gh(".", &identified, "");
+        world.run_keyed(".", &["telemetry", "off"], "").ok();
+        held.finish().ok();
+        assert_eq!(world.policy(), json!(["off", null, "default", null]));
+        world.assert_anonymous();
+    }
+
+    #[test]
+    fn a_lock_released_meanwhile_is_not_announced() {
+        let mut telemetry = locked("phc_old");
+        telemetry["mode"] = json!("anonymous");
+        telemetry["lastEnrollmentCheck"] = json!(0);
+        let world = world(telemetry);
+        let held = world.hold_in_gh(".", &["thoughts", "status"], "phc_old");
+        world.run_keyed(".", &REFRESH, "").ok();
+        let ran = held.finish().ok();
+        assert_eq!(world.policy(), json!(["anonymous", null, "default", null]));
+        assert!(!ran.stderr.contains("organization"), "{}", ran.stderr);
+        world.assert_anonymous();
+    }
+
+    #[test]
+    fn an_install_during_an_opt_out_stores_no_event() {
+        let world = world(telemetry("anonymous"));
+        let install = world.hold_install();
+        world.run_keyed(".", &["telemetry", "off"], "").ok();
+        install.finish().ok();
+        let spool = std::fs::read_to_string(locate_spool(&world.home)).unwrap_or_default();
+        assert!(!spool.contains("install\""), "{spool}");
+    }
+
     #[test]
     fn a_repo_added_while_another_waits_for_gh_stays_mapped() {
         let world = world(telemetry("off"));

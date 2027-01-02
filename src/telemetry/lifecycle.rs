@@ -200,7 +200,8 @@ fn auto_enroll_inner(
         // Save before spooling $identify so a failed save can't leave
         // behind an identify event that contradicts on-disk mode.
         config.save(config_path)?;
-        if was_first_lock {
+        // Another command may have released that lock meanwhile.
+        if was_first_lock && config.telemetry.is_locked() {
             disclosure::print_corporate_lock_disclosure(&owner_repo, org_id.as_deref());
             let _ = identify::record_identify(config);
         }
@@ -296,7 +297,8 @@ pub fn provision_identity(config: &mut HyprlayerConfig) -> bool {
 /// First-run community-key disclosure. Skipped when an org override is
 /// already in effect (the org owns user comms in that case).
 pub fn maybe_print_disclosure(config: &HyprlayerConfig, was_first_run: bool) {
-    if was_first_run && config.telemetry.api_key_source == KeySource::Default {
+    let is_on = config.telemetry.mode != TelemetryMode::Off;
+    if was_first_run && is_on && config.telemetry.api_key_source == KeySource::Default {
         disclosure::print_telemetry_disclosure();
     }
 }
