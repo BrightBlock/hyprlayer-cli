@@ -41,7 +41,7 @@ pub fn config(args: TelemetryConfigArgs) -> Result<()> {
     if reset {
         cfg.telemetry.api_key = None;
         cfg.telemetry.api_key_source = KeySource::Default;
-        cfg.save(&config_path)?;
+        cfg.save_unless_locked(&config_path)?;
         return Ok(());
     }
 
@@ -56,7 +56,7 @@ pub fn config(args: TelemetryConfigArgs) -> Result<()> {
         mutated = true;
     }
     if mutated {
-        cfg.save(&config_path)?;
+        cfg.save_unless_locked(&config_path)?;
     }
     Ok(())
 }

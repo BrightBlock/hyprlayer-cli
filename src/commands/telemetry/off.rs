@@ -25,7 +25,7 @@ fn off_with_settings(args: TelemetryOffArgs, settings: Option<&Path>) -> Result<
     // SkippedStickyOff instead of treating this as a pristine install.
     cfg.telemetry.ensure_ids(generate_device_salt);
     cfg.telemetry.mode = TelemetryMode::Off;
-    cfg.save(&config_path)?;
+    cfg.save_unless_locked(&config_path)?;
 
     // Best-effort: remove the Stop hook so opted-out users don't pay
     // the per-turn process spawn that would no-op on `is_recording()`.
@@ -60,7 +60,7 @@ mod tests {
     fn off_refuses_when_locked_and_leaves_config_intact() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("config.json");
-        let cfg = locked_config_with_org(Some("acme"));
+        let mut cfg = locked_config_with_org(Some("acme"));
         cfg.save(&path).unwrap();
 
         let args = TelemetryOffArgs {
@@ -113,7 +113,7 @@ mod tests {
     fn off_locked_error_omits_org_clause_when_unset() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("config.json");
-        let cfg = locked_config_with_org(None);
+        let mut cfg = locked_config_with_org(None);
         cfg.save(&path).unwrap();
 
         let args = TelemetryOffArgs {

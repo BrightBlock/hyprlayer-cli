@@ -1,4 +1,4 @@
-use crate::config::HyprlayerConfig;
+use crate::config::{HyprlayerConfig, TelemetryMode};
 
 use super::event::Event;
 use super::spool;
@@ -7,6 +7,10 @@ use super::spool;
 /// to the now-known user_id. Caller has already flipped `mode = Identified`
 /// and saved config.
 pub fn record_identify(config: &HyprlayerConfig) -> std::io::Result<()> {
+    // The save may have kept another command's mode, such as an opt-out.
+    if config.telemetry.mode != TelemetryMode::Identified {
+        return Ok(());
+    }
     let installation_id = match config.telemetry.installation_id.as_deref() {
         Some(id) => id,
         None => return Ok(()),
@@ -50,7 +54,7 @@ fn record_identify_at(config: &HyprlayerConfig, path: &std::path::Path) -> std::
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::{TelemetryConfig, TelemetryMode, ThoughtsConfig};
+    use crate::config::{TelemetryConfig, ThoughtsConfig};
 
     #[test]
     fn record_identify_writes_one_event() {

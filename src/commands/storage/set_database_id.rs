@@ -35,7 +35,7 @@ mod tests {
     use tempfile::TempDir;
 
     fn seed_notion_config(path: &std::path::Path, current_repo_str: &str) -> anyhow::Result<()> {
-        let config = HyprlayerConfig {
+        let mut config = HyprlayerConfig {
             version: Some(3),
             thoughts: Some(ThoughtsConfig {
                 user: "alice".to_string(),
@@ -58,7 +58,7 @@ mod tests {
     }
 
     fn seed_git_config(path: &std::path::Path, current_repo_str: &str) -> anyhow::Result<()> {
-        let config = HyprlayerConfig {
+        let mut config = HyprlayerConfig {
             version: Some(3),
             thoughts: Some(ThoughtsConfig {
                 user: "alice".to_string(),

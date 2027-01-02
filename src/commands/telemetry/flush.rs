@@ -18,8 +18,7 @@ pub fn flush_cmd(args: TelemetryFlushArgs) -> Result<()> {
             if count > 0 {
                 eprintln!("flushed {count} event(s)");
             }
-            // Reload to narrow the clobber window: the cfg we loaded
-            // before the HTTP POST is now seconds stale.
+            // Reloaded, so a config deleted during the POST isn't written again.
             let mut latest = HyprlayerConfig::load(&config_path)?;
             latest.telemetry.last_flush = unix_now();
             latest.save(&config_path)?;

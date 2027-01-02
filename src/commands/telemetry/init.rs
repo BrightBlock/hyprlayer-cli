@@ -13,7 +13,7 @@ pub fn init(args: TelemetryInitArgs) -> Result<()> {
     } = args;
     let config_path = config.path()?;
 
-    let mut cfg = config.load_or_default()?;
+    let mut cfg = lifecycle::load_to_opt_in(&config)?;
     let prior_mode = cfg.telemetry.mode;
     let new_mode: TelemetryMode = mode.into();
 
@@ -39,7 +39,11 @@ pub fn init(args: TelemetryInitArgs) -> Result<()> {
     let was_first_run = lifecycle::provision_identity(&mut cfg);
     let _ = lifecycle::refresh_org_config(&mut cfg);
     cfg.telemetry.mode = new_mode;
-    cfg.save(&config_path)?;
+    if weakens_lock {
+        cfg.save_unless_locked(&config_path)?;
+    } else {
+        cfg.save(&config_path)?;
+    }
 
     lifecycle::maybe_print_disclosure(&cfg, was_first_run);
 
@@ -89,7 +93,7 @@ mod tests {
     fn write(cfg: &HyprlayerConfig) -> (tempfile::TempDir, std::path::PathBuf) {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("config.json");
-        cfg.save(&path).unwrap();
+        cfg.clone().save(&path).unwrap();
         (dir, path)
     }
 

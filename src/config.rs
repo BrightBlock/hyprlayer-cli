@@ -1,8 +1,11 @@
 use anyhow::{Context, Result};
+use fs2::FileExt;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
+
+use crate::backends::anytype::DEFAULT_ANYTYPE_TOKEN_ENV;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default, clap::ValueEnum)]
 #[serde(rename_all = "lowercase")]
@@ -105,6 +108,23 @@ impl Default for BackendConfig {
 }
 
 impl BackendConfig {
+    /// Field by field for one kind. After a switch the whole value counts, or kinds would mix.
+    fn merge(&mut self, loaded: &Self, ours: &Self) {
+        match (self, loaded, ours) {
+            (Self::Git(saved), Self::Git(loaded), Self::Git(ours)) => saved.merge(loaded, ours),
+            (Self::Obsidian(saved), Self::Obsidian(loaded), Self::Obsidian(ours)) => {
+                saved.merge(loaded, ours)
+            }
+            (Self::Notion(saved), Self::Notion(loaded), Self::Notion(ours)) => {
+                saved.merge(loaded, ours)
+            }
+            (Self::Anytype(saved), Self::Anytype(loaded), Self::Anytype(ours)) => {
+                saved.merge(loaded, ours)
+            }
+            (saved, loaded, ours) => merge_value(saved, loaded, ours),
+        }
+    }
+
     pub fn kind(&self) -> BackendKind {
         match self {
             BackendConfig::Git(_) => BackendKind::Git,
@@ -241,6 +261,79 @@ impl BackendConfig {
     }
 }
 
+impl GitConfig {
+    fn merge(&mut self, loaded: &Self, ours: &Self) {
+        let Self {
+            thoughts_repo,
+            repos_dir,
+            global_dir,
+        } = ours;
+        merge_value(
+            &mut self.thoughts_repo,
+            &loaded.thoughts_repo,
+            thoughts_repo,
+        );
+        merge_value(&mut self.repos_dir, &loaded.repos_dir, repos_dir);
+        merge_value(&mut self.global_dir, &loaded.global_dir, global_dir);
+    }
+}
+
+impl ObsidianConfig {
+    fn merge(&mut self, loaded: &Self, ours: &Self) {
+        let Self {
+            vault_path,
+            vault_subpath,
+            repos_dir,
+            global_dir,
+        } = ours;
+        merge_value(&mut self.vault_path, &loaded.vault_path, vault_path);
+        merge_value(
+            &mut self.vault_subpath,
+            &loaded.vault_subpath,
+            vault_subpath,
+        );
+        merge_value(&mut self.repos_dir, &loaded.repos_dir, repos_dir);
+        merge_value(&mut self.global_dir, &loaded.global_dir, global_dir);
+    }
+}
+
+impl NotionConfig {
+    fn merge(&mut self, loaded: &Self, ours: &Self) {
+        let Self {
+            parent_page_id,
+            database_id,
+        } = ours;
+        merge_value(
+            &mut self.parent_page_id,
+            &loaded.parent_page_id,
+            parent_page_id,
+        );
+        merge_value(&mut self.database_id, &loaded.database_id, database_id);
+    }
+}
+
+impl AnytypeConfig {
+    fn merge(&mut self, loaded: &Self, ours: &Self) {
+        let Self {
+            space_id,
+            type_id,
+            api_token_env,
+        } = ours;
+        merge_value(&mut self.space_id, &loaded.space_id, space_id);
+        merge_value(&mut self.type_id, &loaded.type_id, type_id);
+        // `thoughts init` fills in the default only where no name was chosen.
+        let is_fallback = loaded.api_token_env.is_none()
+            && api_token_env.as_deref() == Some(DEFAULT_ANYTYPE_TOKEN_ENV);
+        if self.api_token_env.is_none() || !is_fallback {
+            merge_value(
+                &mut self.api_token_env,
+                &loaded.api_token_env,
+                api_token_env,
+            );
+        }
+    }
+}
+
 fn dispatch_mismatch(expected: BackendKind, actual: BackendKind) -> anyhow::Error {
     anyhow::anyhow!("{expected} backend dispatched on {actual} config")
 }
@@ -257,13 +350,101 @@ fn write_secure(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     file.sync_all()
 }
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+/// Held only to read, merge and write. `None` where files can't be locked,
+/// as on some network drives.
+pub fn lock_file(config_path: &Path) -> Option<fs::File> {
+    let lock_path = sibling(config_path, ".", ".lock");
+    let lock = crate::secure_fs::open_secure(&lock_path, |o| {
+        o.read(true).write(true).create(true).truncate(false);
+    })
+    .ok()?;
+    lock.lock_exclusive().ok()?;
+    Some(lock)
+}
+
+fn sibling(config_path: &Path, prefix: &str, suffix: &str) -> PathBuf {
+    let mut name = std::ffi::OsString::from(prefix);
+    name.push(config_path.file_name().unwrap_or("config.json".as_ref()));
+    name.push(suffix);
+    config_path.with_file_name(name)
+}
+
+/// Readers take no lock, so they must never see half a file.
+pub fn write_atomic(config_path: &Path, json: &str) -> Result<()> {
+    let tmp_path = sibling(config_path, "", &format!(".tmp.{}", std::process::id()));
+    if let Err(e) = write_secure(&tmp_path, json.as_bytes()) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(anyhow::Error::new(e).context(format!(
+            "Failed to write config tempfile: {}",
+            tmp_path.display()
+        )));
+    }
+    if let Err(e) = fs::rename(&tmp_path, config_path) {
+        // A failed rename leaves the tempfile behind; clear it so
+        // repeated startup checks don't accumulate stale `<name>.tmp.<pid>`
+        // siblings in the config directory.
+        let _ = fs::remove_file(&tmp_path);
+        return Err(anyhow::Error::new(e).context(format!(
+            "Failed to atomically rename {} -> {}",
+            tmp_path.display(),
+            config_path.display()
+        )));
+    }
+    Ok(())
+}
+
+#[derive(Debug)]
+struct UnknownVersion(u32);
+
+impl std::fmt::Display for UnknownVersion {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "Unknown config version: {}", self.0)
+    }
+}
+
+impl std::error::Error for UnknownVersion {}
+
+fn merge_value<T: PartialEq + Clone>(saved: &mut T, loaded: &T, ours: &T) {
+    if ours != loaded {
+        *saved = ours.clone();
+    }
+}
+
+fn merge_entries<T: PartialEq + Clone>(
+    saved: &mut HashMap<String, T>,
+    loaded: &HashMap<String, T>,
+    ours: &HashMap<String, T>,
+    merge: impl Fn(&mut T, &T, &T),
+) {
+    saved.retain(|key, _| ours.contains_key(key) || !loaded.contains_key(key));
+    for (key, value) in ours {
+        let before = loaded.get(key);
+        if before == Some(value) {
+            continue;
+        }
+        match (saved.get_mut(key), before) {
+            (Some(saved), Some(before)) => merge(saved, before, value),
+            _ => {
+                saved.insert(key.clone(), value.clone());
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct ProfileConfig {
     pub backend: BackendConfig,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+impl ProfileConfig {
+    fn merge(&mut self, loaded: &Self, ours: &Self) {
+        let Self { backend } = ours;
+        self.backend.merge(&loaded.backend, backend);
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(untagged)]
 pub enum RepoMapping {
     String(String),
@@ -299,7 +480,7 @@ impl RepoMapping {
     }
 }
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct ThoughtsConfig {
     pub user: String,
@@ -404,6 +585,84 @@ impl TelemetryConfig {
         .into()
     }
 
+    /// The values that belong together, so they are saved together.
+    fn policy(&self) -> (TelemetryMode, KeySource, Option<&str>, Option<&str>) {
+        (
+            self.mode,
+            self.api_key_source,
+            self.api_key.as_deref(),
+            self.org_id.as_deref(),
+        )
+    }
+
+    pub fn has_opted_out(&self) -> bool {
+        self.mode == TelemetryMode::Off && self.installation_id.is_some()
+    }
+
+    /// Takes what `ours` changed since it was `loaded`.
+    fn merge(&mut self, loaded: &Self, ours: &Self) {
+        // Without `..`, so a new field can't be forgotten here.
+        let Self {
+            mode,
+            installation_id,
+            device_salt,
+            api_key,
+            api_key_source,
+            org_id,
+            last_flush,
+            last_config_refresh,
+            last_enrollment_check,
+            hook_opt_out,
+        } = ours;
+        if !self.outranks(loaded, ours) {
+            self.mode = *mode;
+            self.api_key.clone_from(api_key);
+            self.api_key_source = *api_key_source;
+            self.org_id.clone_from(org_id);
+        }
+        // The first identity stays, or this machine would count as two.
+        if *installation_id != loaded.installation_id && self.installation_id.is_none() {
+            self.installation_id.clone_from(installation_id);
+        }
+        if *device_salt != loaded.device_salt && self.device_salt.is_none() {
+            self.device_salt.clone_from(device_salt);
+        }
+        merge_value(&mut self.last_flush, &loaded.last_flush, last_flush);
+        merge_value(
+            &mut self.last_config_refresh,
+            &loaded.last_config_refresh,
+            last_config_refresh,
+        );
+        merge_value(
+            &mut self.last_enrollment_check,
+            &loaded.last_enrollment_check,
+            last_enrollment_check,
+        );
+        merge_value(&mut self.hook_opt_out, &loaded.hook_opt_out, hook_opt_out);
+    }
+
+    /// Whether the saved policy stays as it is, whatever `ours` says.
+    fn outranks(&self, loaded: &Self, ours: &Self) -> bool {
+        if ours.policy() == loaded.policy() {
+            return true;
+        }
+        if self.policy() == loaded.policy() && self.installation_id == loaded.installation_id {
+            return false;
+        }
+        if ours.is_locked() {
+            // Only a key read from GitHub meanwhile can replace or restore a lock.
+            let same_key = loaded.is_locked() && ours.api_key == loaded.api_key;
+            let weaker = self.is_locked() && ours.mode != TelemetryMode::Identified;
+            return same_key || weaker;
+        }
+        if self.is_locked() {
+            // `--refresh` releases only the key it asked about.
+            return !loaded.is_locked() || self.api_key != loaded.api_key;
+        }
+        let enrolled_meanwhile = loaded.installation_id.is_none() && self.installation_id.is_some();
+        enrolled_meanwhile || (self.has_opted_out() && !loaded.has_opted_out())
+    }
+
     /// Provision installation_id and device_salt on first opt-in. Idempotent
     /// — subsequent calls preserve existing values, so `telemetry off`
     /// followed by `on` keeps the same identity.
@@ -427,6 +686,41 @@ pub struct EffectiveConfig {
 }
 
 impl ThoughtsConfig {
+    /// Takes what `ours` changed since it was `loaded`.
+    fn merge(&mut self, loaded: &Self, ours: &Self) {
+        let Self {
+            user,
+            backend,
+            repo_mappings,
+            profiles,
+        } = ours;
+        merge_value(&mut self.user, &loaded.user, user);
+        self.backend.merge(&loaded.backend, backend);
+        merge_entries(
+            &mut self.repo_mappings,
+            &loaded.repo_mappings,
+            repo_mappings,
+            |saved, _, ours| *saved = ours.clone(),
+        );
+        merge_entries(
+            &mut self.profiles,
+            &loaded.profiles,
+            profiles,
+            ProfileConfig::merge,
+        );
+        // `profile delete` would have refused, had it seen the new mapping.
+        for (repo, mapping) in repo_mappings {
+            if loaded.repo_mappings.get(repo) != Some(mapping)
+                && let Some(name) = mapping.profile()
+                && let Some(profile) = profiles.get(name)
+            {
+                self.profiles
+                    .entry(name.to_string())
+                    .or_insert_with(|| profile.clone());
+            }
+        }
+    }
+
     pub fn is_thoughts_configured(&self) -> bool {
         if self.user.is_empty() {
             return false;
@@ -563,6 +857,9 @@ pub struct HyprlayerConfig {
     pub thoughts: Option<ThoughtsConfig>,
     #[serde(default)]
     pub telemetry: TelemetryConfig,
+    /// The config as last read or saved, which tells `save` what changed since.
+    #[serde(skip)]
+    pub loaded: Option<Box<HyprlayerConfig>>,
 }
 
 impl Default for HyprlayerConfig {
@@ -579,6 +876,7 @@ impl Default for HyprlayerConfig {
             auto_update: false,
             thoughts: None,
             telemetry: TelemetryConfig::default(),
+            loaded: None,
         }
     }
 }
@@ -694,91 +992,154 @@ impl HyprlayerConfig {
     /// Load config from a file path, auto-migrating older shapes to v4.
     pub fn load(config_path: &Path) -> Result<Self> {
         let (cfg, migrated) = Self::read(config_path)?;
-        if migrated {
-            cfg.save(config_path)?;
+        if !migrated {
+            return Ok(cfg);
         }
-        Ok(cfg)
+        Ok(cfg.merge_into_file(config_path)?.remembered())
     }
 
     /// `load` without writing a migrated config back.
     pub fn read(config_path: &Path) -> Result<(Self, bool)> {
         let content = fs::read_to_string(config_path)
             .with_context(|| format!("Failed to read config file: {}", config_path.display()))?;
+        let (cfg, migrated) = Self::parse(&content)?;
+        Ok((cfg.remembered(), migrated))
+    }
+
+    fn remembered(mut self) -> Self {
+        self.loaded = None;
+        self.loaded = Some(Box::new(self.clone()));
+        self
+    }
+
+    fn parse(content: &str) -> Result<(Self, bool)> {
         let peek: VersionPeek =
-            serde_json::from_str(&content).with_context(|| "Failed to parse config file")?;
+            serde_json::from_str(content).with_context(|| "Failed to parse config file")?;
         let version = peek.version.unwrap_or(0);
 
         let cfg = match version {
             0 | 1 => {
-                let v2 = Self::migrate_v1(&content)?;
+                let v2 = Self::migrate_v1(content)?;
                 let v3 = Self::migrate_v2(&serde_json::to_string(&v2)?)?;
                 Self::migrate_v3(v3)
             }
             2 => {
-                let v3 = Self::migrate_v2(&content)?;
+                let v3 = Self::migrate_v2(content)?;
                 Self::migrate_v3(v3)
             }
             3 => {
-                let v3: HyprlayerConfig = serde_json::from_str(&content)
+                let v3: HyprlayerConfig = serde_json::from_str(content)
                     .with_context(|| "Failed to parse v3 config file")?;
                 Self::migrate_v3(v3)
             }
-            4 => {
-                serde_json::from_str(&content).with_context(|| "Failed to parse v4 config file")?
-            }
-            v => return Err(anyhow::anyhow!("Unknown config version: {v}")),
+            4 => serde_json::from_str(content).with_context(|| "Failed to parse v4 config file")?,
+            v => return Err(UnknownVersion(v).into()),
         };
 
         Ok((cfg, version != 4))
     }
 
-    /// Save config to a file path.
-    ///
-    /// Atomic write: serialize to a sibling `<name>.tmp.<pid>` first, then
-    /// `rename` over the destination. Two concurrent `hyprlayer`
-    /// invocations writing the same config in the same window can
-    /// otherwise interleave bytes and produce invalid JSON; one of them
-    /// would then fail to load on the next startup. POSIX `rename` is
-    /// atomic; Windows `MoveFileEx` (which `fs::rename` calls into) is
-    /// effectively atomic for same-volume moves.
-    pub fn save(&self, config_path: &Path) -> Result<()> {
+    /// Saves what this process changed since it read or saved the config, and
+    /// takes over what other commands saved meanwhile, except in `thoughts`:
+    /// the running command goes on with the notes setup it chose.
+    pub fn save(&mut self, config_path: &Path) -> Result<()> {
+        let merged = self.merge_into_file(config_path)?;
+        let thoughts = self.thoughts.take();
+        *self = Self { thoughts, ..merged }.remembered();
+        Ok(())
+    }
+
+    /// `save` for a telemetry choice, which fails if an organization locked it meanwhile.
+    pub fn save_unless_locked(&mut self, config_path: &Path) -> Result<()> {
+        let chosen = self.telemetry.clone();
+        self.save(config_path)?;
+        if self.telemetry.is_locked() && self.telemetry.policy() != chosen.policy() {
+            return Err(self.telemetry.locked_error());
+        }
+        Ok(())
+    }
+
+    fn merge_into_file(&self, config_path: &Path) -> Result<Self> {
         if let Some(parent) = config_path.parent() {
             fs::create_dir_all(parent).with_context(|| {
                 format!("Failed to create config directory: {}", parent.display())
             })?;
         }
-        let json = serde_json::to_string_pretty(&self)?;
-
-        let pid = std::process::id();
-        let mut tmp_name = config_path
-            .file_name()
-            .map(|n| n.to_os_string())
-            .unwrap_or_else(|| "config.json".into());
-        tmp_name.push(format!(".tmp.{pid}"));
-        let tmp_path = match config_path.parent() {
-            Some(parent) => parent.join(&tmp_name),
-            None => PathBuf::from(&tmp_name),
+        let _lock = lock_file(config_path);
+        let merged = match fs::read_to_string(config_path) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => self.clone(),
+            content => {
+                let parsed = content
+                    .map_err(anyhow::Error::from)
+                    .and_then(|content| Self::parse(&content));
+                let (mut saved, _) = parsed.map_err(|e| unreadable(config_path, e))?;
+                saved.merge(self);
+                saved
+            }
         };
+        write_atomic(config_path, &serde_json::to_string_pretty(&merged)?)?;
+        Ok(merged)
+    }
 
-        if let Err(e) = write_secure(&tmp_path, json.as_bytes()) {
-            let _ = fs::remove_file(&tmp_path);
-            return Err(anyhow::Error::new(e).context(format!(
-                "Failed to write config tempfile: {}",
-                tmp_path.display()
-            )));
+    /// Takes what `ours` changed since it was loaded.
+    fn merge(&mut self, ours: &Self) {
+        let nothing = Self::default();
+        let loaded = ours.loaded.as_deref().unwrap_or(&nothing);
+        // Without `..`, so a new field can't be forgotten here.
+        let Self {
+            version: _,
+            last_version_check,
+            last_agent_check,
+            agents_installed_sha,
+            agents_installed_version,
+            agents_pinned_version,
+            agents_kept,
+            disable_update_check,
+            auto_update,
+            thoughts,
+            telemetry,
+            loaded: _,
+        } = ours;
+        merge_value(
+            &mut self.last_version_check,
+            &loaded.last_version_check,
+            last_version_check,
+        );
+        merge_value(
+            &mut self.last_agent_check,
+            &loaded.last_agent_check,
+            last_agent_check,
+        );
+        merge_value(
+            &mut self.agents_installed_sha,
+            &loaded.agents_installed_sha,
+            agents_installed_sha,
+        );
+        merge_value(
+            &mut self.agents_installed_version,
+            &loaded.agents_installed_version,
+            agents_installed_version,
+        );
+        merge_value(
+            &mut self.agents_pinned_version,
+            &loaded.agents_pinned_version,
+            agents_pinned_version,
+        );
+        merge_value(&mut self.agents_kept, &loaded.agents_kept, agents_kept);
+        merge_value(
+            &mut self.disable_update_check,
+            &loaded.disable_update_check,
+            disable_update_check,
+        );
+        merge_value(&mut self.auto_update, &loaded.auto_update, auto_update);
+        match (&mut self.thoughts, thoughts) {
+            (Some(saved), Some(ours)) => {
+                let before = loaded.thoughts.clone().unwrap_or_default();
+                saved.merge(&before, ours);
+            }
+            (saved, ours) => merge_value(saved, &loaded.thoughts, ours),
         }
-        if let Err(e) = fs::rename(&tmp_path, config_path) {
-            // A failed rename leaves the tempfile behind; clear it so
-            // repeated startup checks don't accumulate stale `<name>.tmp.<pid>`
-            // siblings in the config directory.
-            let _ = fs::remove_file(&tmp_path);
-            return Err(anyhow::Error::new(e).context(format!(
-                "Failed to atomically rename {} -> {}",
-                tmp_path.display(),
-                config_path.display()
-            )));
-        }
-        Ok(())
+        self.telemetry.merge(&loaded.telemetry, telemetry);
     }
 
     pub fn thoughts_mut(&mut self) -> &mut ThoughtsConfig {
@@ -904,6 +1265,7 @@ impl HyprlayerConfig {
             auto_update: false,
             thoughts,
             telemetry: TelemetryConfig::default(),
+            loaded: None,
         })
     }
 
@@ -913,6 +1275,18 @@ impl HyprlayerConfig {
         cfg.version = Some(4);
         cfg
     }
+}
+
+fn unreadable(config_path: &Path, error: anyhow::Error) -> anyhow::Error {
+    let advice = if error.is::<UnknownVersion>() {
+        "It is from a newer version of Hyprlayer. To update, run:\n    hyprlayer self-update"
+    } else {
+        "Repair or remove that file, then run the command again."
+    };
+    anyhow::anyhow!(
+        "{} was not changed, because it can't be read: {error:#}.\n\n{advice}",
+        config_path.display()
+    )
 }
 
 fn build_v3_backend(
@@ -984,6 +1358,190 @@ pub fn sanitize_directory_name(name: &str) -> String {
 mod tests {
     use super::*;
 
+    // Overlaps that no command can be held in: the file as two processes saw it.
+
+    fn at_once(json: &str) -> (tempfile::TempDir, PathBuf, [HyprlayerConfig; 2]) {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.json");
+        fs::write(&path, json).unwrap();
+        let both = [(); 2].map(|()| HyprlayerConfig::read(&path).unwrap().0);
+        (dir, path, both)
+    }
+
+    fn lock(config: &mut HyprlayerConfig, key: &str) {
+        config.telemetry.mode = TelemetryMode::Identified;
+        config.telemetry.api_key = Some(key.to_string());
+        config.telemetry.api_key_source = KeySource::Github;
+        config.telemetry.org_id = Some(format!("{key}-org"));
+    }
+
+    fn policy(path: &Path) -> (TelemetryMode, Option<String>, KeySource, Option<String>) {
+        let saved = HyprlayerConfig::read(path).unwrap().0.telemetry;
+        (
+            saved.mode,
+            saved.api_key,
+            saved.api_key_source,
+            saved.org_id,
+        )
+    }
+
+    const ENROLLED: &str = r#"{"version": 4, "telemetry":
+        {"mode": "anonymous", "installationId": "i", "deviceSalt": "s"}}"#;
+    const LOCKED: &str = r#"{"version": 4, "telemetry": {"mode": "anonymous", "apiKey": "old",
+        "apiKeySource": "github", "installationId": "i", "deviceSalt": "s"}}"#;
+
+    /// What is saved when `first` and `last` were both made from `loaded`.
+    fn both_saved(loaded: &str, first: &str, last: &str) -> BackendConfig {
+        let wrap = |backend: &str| {
+            format!(r#"{{"version": 4, "thoughts": {{"user": "u", "backend": {backend}}}}}"#)
+        };
+        let (_dir, path, mut both) = at_once(&wrap(loaded));
+        for (config, backend) in both.iter_mut().zip([first, last]) {
+            config.thoughts_mut().backend = serde_json::from_str(backend).unwrap();
+            config.save(&path).unwrap();
+        }
+        let saved = HyprlayerConfig::read(&path).unwrap().0;
+        saved.thoughts.unwrap().backend
+    }
+
+    #[test]
+    fn every_backend_field_merges_on_its_own() {
+        for (kind, fields) in [
+            ("git", &["thoughtsRepo", "reposDir", "globalDir"][..]),
+            (
+                "obsidian",
+                &["vaultPath", "vaultSubpath", "reposDir", "globalDir"],
+            ),
+            ("notion", &["parentPageId", "databaseId"]),
+            ("anytype", &["spaceId", "typeId", "apiTokenEnv"]),
+        ] {
+            let with = |changed: &[usize]| {
+                let mut backend = serde_json::json!({ "kind": kind });
+                for (i, field) in fields.iter().enumerate() {
+                    let value = if changed.contains(&i) { "new" } else { "old" };
+                    backend[*field] = value.into();
+                }
+                backend.to_string()
+            };
+            for i in 0..fields.len() {
+                let others: Vec<_> = (0..fields.len()).filter(|other| *other != i).collect();
+                let all: Vec<_> = (0..fields.len()).collect();
+                let saved = both_saved(&with(&[]), &with(&[i]), &with(&others));
+                let wanted: BackendConfig = serde_json::from_str(&with(&all)).unwrap();
+                assert_eq!(saved, wanted, "{kind} {}", fields[i]);
+            }
+        }
+    }
+
+    #[test]
+    fn a_fallback_token_name_gives_way_to_a_chosen_one() {
+        let named = |name: &str| {
+            format!(r#"{{"kind": "anytype", "spaceId": "s", "apiTokenEnv": "{name}"}}"#)
+        };
+        let none = r#"{"kind": "anytype", "spaceId": "s"}"#;
+        for (first, last) in [("MINE", "ANYTYPE_API_KEY"), ("ANYTYPE_API_KEY", "MINE")] {
+            let saved = both_saved(none, &named(first), &named(last));
+            let saved = saved.as_anytype().unwrap().api_token_env.clone();
+            assert_eq!(saved.as_deref(), Some("MINE"));
+        }
+    }
+
+    #[test]
+    fn two_first_runs_share_one_identity() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.json");
+        let (mut one, mut two) = (HyprlayerConfig::default(), HyprlayerConfig::default());
+        for (config, salt) in [(&mut one, "one"), (&mut two, "two")] {
+            config.telemetry.ensure_ids(|| salt.to_string());
+            config.telemetry.mode = TelemetryMode::Anonymous;
+        }
+        one.last_version_check = Some(7);
+        two.auto_update = true;
+        let id = one.telemetry.installation_id.clone();
+        one.save(&path).unwrap();
+        two.save(&path).unwrap();
+        let saved = HyprlayerConfig::read(&path).unwrap().0;
+        assert_eq!(saved.telemetry.installation_id, id);
+        assert_eq!(saved.telemetry.device_salt.as_deref(), Some("one"));
+        assert_eq!(
+            (saved.last_version_check, saved.auto_update),
+            (Some(7), true)
+        );
+        // The event this command sends next must carry the saved identity.
+        assert_eq!(two.telemetry.installation_id, id);
+    }
+
+    #[test]
+    fn opting_out_loses_to_a_lock_saved_first() {
+        let (_dir, path, [mut off, mut org]) = at_once(ENROLLED);
+        lock(&mut org, "new");
+        org.save(&path).unwrap();
+        off.telemetry.mode = TelemetryMode::Off;
+        off.save(&path).unwrap();
+        let (mode, key, source, org_id) = policy(&path);
+        assert_eq!(
+            (mode, source),
+            (TelemetryMode::Identified, KeySource::Github)
+        );
+        assert_eq!(
+            (key.as_deref(), org_id.as_deref()),
+            (Some("new"), Some("new-org"))
+        );
+    }
+
+    #[test]
+    fn a_released_lock_is_not_restored_by_a_mode_repair() {
+        let (_dir, path, [mut repair, mut refresh]) = at_once(LOCKED);
+        refresh.telemetry.api_key = None;
+        refresh.telemetry.api_key_source = KeySource::Default;
+        refresh.save(&path).unwrap();
+        repair.telemetry.mode = TelemetryMode::Identified;
+        repair.save(&path).unwrap();
+        assert_eq!(
+            policy(&path),
+            (TelemetryMode::Anonymous, None, KeySource::Default, None)
+        );
+    }
+
+    #[test]
+    fn an_old_file_is_not_written_back_over_a_migrated_one() {
+        let old = r#"{"version": 3, "thoughts": {"user": "u", "backend": {"kind": "git",
+            "thoughtsRepo": "t", "reposDir": "r", "globalDir": "g"}}}"#;
+        let (_dir, path, [mut late, _]) = at_once(old);
+        let mut first = HyprlayerConfig::load(&path).unwrap();
+        let demo = RepoMapping::String("demo".to_string());
+        first
+            .thoughts_mut()
+            .repo_mappings
+            .insert("/demo".to_string(), demo);
+        first.save(&path).unwrap();
+        late.save(&path).unwrap();
+        let saved = HyprlayerConfig::read(&path).unwrap().0;
+        assert_eq!(saved.version, Some(4));
+        assert!(saved.thoughts.unwrap().repo_mappings.contains_key("/demo"));
+    }
+
+    #[test]
+    fn a_second_save_keeps_what_the_first_one_found() {
+        let (_dir, path, [mut twice, mut other]) = at_once(ENROLLED);
+        other.auto_update = true;
+        other
+            .thoughts_mut()
+            .repo_mappings
+            .insert("/demo".to_string(), RepoMapping::String("demo".to_string()));
+        other.save(&path).unwrap();
+        for check in [1, 2] {
+            twice.last_version_check = Some(check);
+            twice.save(&path).unwrap();
+        }
+        let saved = HyprlayerConfig::read(&path).unwrap().0;
+        assert_eq!(
+            (saved.last_version_check, saved.auto_update),
+            (Some(2), true)
+        );
+        assert!(saved.thoughts.unwrap().repo_mappings.contains_key("/demo"));
+    }
+
     fn git_thoughts(thoughts_repo: &str, repos_dir: &str, global_dir: &str) -> ThoughtsConfig {
         ThoughtsConfig {
             user: "testuser".to_string(),
@@ -1010,7 +1568,7 @@ mod tests {
         let temp_dir = std::env::temp_dir().join("hyprlayer_test_config_round_trip");
         let config_path = temp_dir.join("config.json");
 
-        let config = HyprlayerConfig {
+        let mut config = HyprlayerConfig {
             version: Some(4),
             last_version_check: Some(1700000000),
             last_agent_check: Some(1700000000),
@@ -1022,6 +1580,7 @@ mod tests {
             auto_update: true,
             thoughts: Some(git_thoughts("~/thoughts", "repos", "global")),
             telemetry: TelemetryConfig::default(),
+            loaded: None,
         };
 
         config.save(&config_path).unwrap();
@@ -1311,7 +1870,7 @@ mod tests {
         let temp_dir = std::env::temp_dir().join("hyprlayer_test_v4_no_migrate");
         let config_path = temp_dir.join("config.json");
 
-        let config = HyprlayerConfig {
+        let mut config = HyprlayerConfig {
             version: Some(4),
             thoughts: Some(git_thoughts("~/thoughts", "repos", "global")),
             ..Default::default()

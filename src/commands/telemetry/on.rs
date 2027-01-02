@@ -6,7 +6,7 @@ use crate::telemetry::lifecycle;
 
 pub fn on(args: TelemetryOnArgs) -> Result<()> {
     let config_path = args.config.path()?;
-    let mut cfg = args.config.load_or_default()?;
+    let mut cfg = lifecycle::load_to_opt_in(&args.config)?;
 
     lifecycle::enroll(&mut cfg, &config_path)?;
 
