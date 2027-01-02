@@ -159,7 +159,9 @@ impl Sandbox {
     /// Everything but the config, which any command may stamp.
     fn state(&self) -> BTreeMap<String, String> {
         let mut all = files(&self.home);
-        all.retain(|path, _| !path.ends_with("hyprlayer/config.json"));
+        for name in ["config.json", ".config.json.lock"] {
+            all.retain(|path, _| !path.ends_with(&format!("hyprlayer/{name}")));
+        }
         all
     }
 

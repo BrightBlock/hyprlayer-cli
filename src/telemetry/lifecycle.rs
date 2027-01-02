@@ -231,7 +231,10 @@ fn auto_enroll_inner(
     config.telemetry.ensure_ids(generate_device_salt);
     config.telemetry.mode = TelemetryMode::Anonymous;
     config.save(config_path)?;
-    disclosure::print_telemetry_disclosure();
+    // Another command may have opted out or found an organization's lock meanwhile.
+    if config.telemetry.mode == TelemetryMode::Anonymous {
+        disclosure::print_telemetry_disclosure();
+    }
     Ok(AutoEnrollOutcome::EnrolledAnonymous)
 }
 

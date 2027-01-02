@@ -2,6 +2,7 @@ use anyhow::Result;
 use std::fs;
 
 use crate::cli::ProfileDeleteArgs;
+use crate::config;
 
 fn check_profile_not_in_use(config: &serde_json::Value, profile_name: &str) -> Result<()> {
     let repo_mappings = config
@@ -34,9 +35,10 @@ pub fn delete(args: ProfileDeleteArgs) -> Result<()> {
     let ProfileDeleteArgs {
         name: profile_name,
         force,
-        config,
+        config: config_args,
     } = args;
-    let (config_path, mut config_json) = config.load_raw()?;
+    let _lock = config::lock_file(&config_args.path()?);
+    let (config_path, mut config_json) = config_args.load_raw()?;
 
     if !force {
         check_profile_not_in_use(&config_json, &profile_name)?;
@@ -64,7 +66,15 @@ pub fn delete(args: ProfileDeleteArgs) -> Result<()> {
         thoughts_obj.remove("profiles");
     }
 
-    fs::write(&config_path, serde_json::to_string_pretty(&config_json)?)?;
-
-    Ok(())
+    let json = serde_json::to_string_pretty(&config_json)?;
+    config::write_atomic(&config_path, &json).or_else(|error| {
+        let denied = error
+            .downcast_ref::<std::io::Error>()
+            .is_some_and(|e| e.kind() == std::io::ErrorKind::PermissionDenied);
+        // Only the folder may be read-only.
+        if denied {
+            return Ok(fs::write(&config_path, &json)?);
+        }
+        Err(error)
+    })
 }
