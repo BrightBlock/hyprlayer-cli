@@ -235,6 +235,7 @@ pub fn run_startup_checks(
     } else {
         config::HyprlayerConfig::default()
     };
+    telemetry::lifecycle::remember_start(&cfg);
 
     let now = unix_now();
 

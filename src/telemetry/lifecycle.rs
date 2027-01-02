@@ -1,7 +1,9 @@
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 
 use anyhow::Result;
 
+use crate::cli::ConfigArgs;
 use crate::config::{HyprlayerConfig, KeySource, TelemetryMode, ThoughtsConfig};
 
 use super::{disclosure, generate_device_salt, identify, org_config, unix_now};
@@ -23,6 +25,35 @@ impl std::fmt::Display for LockedError {
 }
 
 impl std::error::Error for LockedError {}
+
+/// Empty if telemetry was turned off before this process started.
+static MODE_AT_START: OnceLock<TelemetryMode> = OnceLock::new();
+
+pub fn remember_start(config: &HyprlayerConfig) {
+    if !config.telemetry.has_opted_out() {
+        // Off without an opt-out is a first run, which startup makes anonymous.
+        let mode = match config.telemetry.mode {
+            TelemetryMode::Off => TelemetryMode::Anonymous,
+            mode => mode,
+        };
+        let _ = MODE_AT_START.set(mode);
+    }
+}
+
+/// For commands that turn telemetry on. An opt-out saved during the startup checks
+/// counts as saved after this load, so `save` keeps it.
+pub fn load_to_opt_in(args: &ConfigArgs) -> Result<HyprlayerConfig> {
+    let mut config = args.load_or_default()?;
+    if config.telemetry.has_opted_out()
+        && let Some(mode) = MODE_AT_START.get()
+    {
+        config.telemetry.mode = *mode;
+        if let Some(loaded) = &mut config.loaded {
+            loaded.telemetry.mode = *mode;
+        }
+    }
+    Ok(config)
+}
 
 /// Outcome of one `gh variable get` cycle. Caller decides whether to print
 /// user-facing diagnostics, save, or just record.

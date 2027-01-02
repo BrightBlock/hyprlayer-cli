@@ -13,7 +13,7 @@ pub fn init(args: TelemetryInitArgs) -> Result<()> {
     } = args;
     let config_path = config.path()?;
 
-    let mut cfg = config.load_or_default()?;
+    let mut cfg = lifecycle::load_to_opt_in(&config)?;
     let prior_mode = cfg.telemetry.mode;
     let new_mode: TelemetryMode = mode.into();
 

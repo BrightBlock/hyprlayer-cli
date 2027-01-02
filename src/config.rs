@@ -595,7 +595,7 @@ impl TelemetryConfig {
         )
     }
 
-    fn has_opted_out(&self) -> bool {
+    pub fn has_opted_out(&self) -> bool {
         self.mode == TelemetryMode::Off && self.installation_id.is_some()
     }
 

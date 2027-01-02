@@ -302,8 +302,14 @@ impl World {
     }
 
     fn start(&self, repo: &str, args: &[&str]) -> Held {
+        self.start_with(repo, args, |_| {})
+    }
+
+    fn start_with(&self, repo: &str, args: &[&str], set_up: impl Fn(&mut Command)) -> Held {
         let github = GitHub::holding();
-        let child = self.command(repo, args, &github).spawn().unwrap();
+        let mut command = self.command(repo, args, &github);
+        set_up(&mut command);
+        let child = command.spawn().unwrap();
         let gate = Arc::clone(&github.gate);
         let held = Held {
             child: Some(child),
@@ -591,6 +597,46 @@ fn commands_work_in_a_folder_that_cannot_be_changed() {
 }
 
 // --- telemetry -------------------------------------------------------------
+
+const OPT_INS: [&[&str]; 2] = [
+    &["telemetry", "init", "--mode", "identified"],
+    &["telemetry", "on"],
+];
+
+impl World {
+    /// Off, with the username in no stored event.
+    #[track_caller]
+    fn assert_opted_out(&self) {
+        assert_eq!(self.load()["telemetry"]["mode"], "off");
+        let spool = std::fs::read_to_string(locate_spool(&self.home)).unwrap_or_default();
+        assert!(
+            !spool.contains("identify") && !spool.contains("sam"),
+            "{spool}"
+        );
+    }
+}
+
+#[test]
+fn opting_out_during_a_release_check_or_download_wins() {
+    for opt_in in OPT_INS {
+        for downloads in [false, true] {
+            let world = World::new();
+            world.change(|config| config["telemetry"] = telemetry("anonymous"));
+            let held = match downloads {
+                false => world.hold(".", opt_in),
+                true => {
+                    world.change(|config| config["lastVersionCheck"] = json!(now()));
+                    world.start_with(".", opt_in, |command| {
+                        command.env_remove("HYPRLAYER_SKIP_AGENT_CHECK");
+                    })
+                }
+            };
+            world.run(".", &["telemetry", "off"]).ok();
+            held.finish().ok();
+            world.assert_opted_out();
+        }
+    }
+}
 
 /// Commands held in a stub `gh`, and an organization that can lock telemetry.
 #[cfg(unix)]
@@ -887,6 +933,68 @@ exit 1
         held.finish().ok();
         assert_eq!(world.policy(), json!(["off", null, "default", null]));
         world.assert_anonymous();
+    }
+
+    /// Startup looks for an organization's key before the command itself runs.
+    fn looking_for_a_key(mut telemetry: Value) -> World {
+        telemetry["lastEnrollmentCheck"] = json!(0);
+        world(telemetry)
+    }
+
+    #[test]
+    fn opting_out_before_or_after_the_command_loads_ends_the_same() {
+        for opt_in in OPT_INS {
+            let ends = [looking_for_a_key, world].map(|world| {
+                let world = world(telemetry("anonymous"));
+                let held = world.hold_in_gh(".", opt_in, "");
+                let off = world.run_keyed(".", &["telemetry", "off"], "").ok();
+                let before = std::fs::read_to_string(&world.config).unwrap();
+                let ran = held.finish().ok();
+                record("opt-out-at-startup", &before, &world, &[&off, &ran]);
+                world.assert_opted_out();
+                let hook = std::fs::read_to_string(world.home.join(".claude/settings.json"));
+                assert!(!hook.unwrap_or_default().contains("record-from-hook"));
+                (ran.stdout, ran.stderr)
+            });
+            assert_eq!(ends[0], ends[1], "{opt_in:?}");
+        }
+    }
+
+    #[test]
+    fn opting_out_during_a_first_opt_in_wins() {
+        for opt_in in OPT_INS {
+            let world = world(json!({}));
+            let held = world.hold_in_gh(".", opt_in, "");
+            world.run_keyed(".", &["telemetry", "off"], "").ok();
+            held.finish().ok();
+            world.assert_opted_out();
+        }
+    }
+
+    #[test]
+    fn telemetry_that_was_off_or_new_can_be_turned_on() {
+        for (opt_in, mode) in OPT_INS.into_iter().zip(["identified", "anonymous"]) {
+            for start in [telemetry("off"), json!({})] {
+                let world = looking_for_a_key(start);
+                let held = world.hold_in_gh(".", opt_in, "");
+                world.repo("other");
+                world.run_keyed("other", &init("other"), "").ok();
+                held.finish().ok();
+                assert_eq!(world.policy(), json!([mode, null, "default", null]));
+                world.assert_mapped(&["other"]);
+            }
+        }
+    }
+
+    #[test]
+    fn a_lock_found_at_startup_is_no_opt_out() {
+        for opt_in in OPT_INS {
+            for mode in ["off", "anonymous"] {
+                let world = looking_for_a_key(telemetry(mode));
+                world.run_keyed(".", opt_in, "phc_new").ok();
+                assert_eq!(world.policy(), locked_by("phc_new"));
+            }
+        }
     }
 
     #[test]
